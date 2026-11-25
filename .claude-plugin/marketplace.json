@@ -1,8 +1,8 @@
 {
   "name": "ai-bunshin-marketplace",
-  "description": "Shadow Desk（ai-bunshin）の配布元。オープラン株式会社（非公式・β版・MIT）",
+  "description": "Shadow Desk（ai-bunshin）の配布元。坂田 健太 個人（非公式・β版・MIT）",
   "owner": {
-    "name": "オープラン株式会社"
+    "name": "坂田 健太"
   },
   "plugins": [
     {
