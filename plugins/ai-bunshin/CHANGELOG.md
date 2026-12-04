@@ -1,5 +1,18 @@
 # CHANGELOG（ai-bunshin）
 
+## 1.0.0-beta.13 — 2026-12-04（見張り：読むだけの gh（PR・issue の一覧と中身）を通す）
+
+**更新のあと**：何もしなければ今までどおり。開いている会話は、開き直すまで前のまま
+
+- **直したこと（T432）**：見張り（`scripts/ng_guard.py`）は、`gh pr`・`gh issue` を何でも止めていた。PR や issue の一覧と中身を見るだけの `gh` も止まり、開発のたびに本人へ聞く手間が出ていた。読むだけの形だけ通すようにした
+  - **通す（読むだけ）**：`gh pr list`・`gh pr view`・`gh pr diff`・`gh pr checks`・`gh pr status`・`gh issue list`・`gh issue view`・`gh issue status`。オプション（`--repo`・`--json`・`--search`・`--limit`・`--template`・`--web` など）・`cd <パス> &&` の前置き・`| head` のようなパイプ・`2>&1` が付いても通す
+  - **止めたまま**：`gh pr` と `gh issue` のほかの道（create・merge・comment・review・close・reopen・edit・ready・checkout・delete・transfer・develop など）、道を書いていない `gh pr`・`gh issue`、`gh api`（どの形でも）・`gh release`・`gh gist`・`gh repo`。読むだけの `gh` と止める `gh` を `&&`・`;`・`|`・`||`・`&` でつないだものも、止める側が当たるので止まる。道のあとが `list-x`・`list.` のような形も止める（迷う形は止める側）
+  - **変えていない**：`gh run`・`gh workflow` は、前から見張りの規則に無い（読む・動かすの区別なく通っていた）ので、今回も触っていない。本人の許可の例外（`ng_allow`）・ほかの止め方（削除・外部送信など）も変えていない
+  - **直した場所**：`scripts/ng_guard.py` の `gh` の1行を、`release|gist|api|repo` の行と、`pr`・`issue` を「読む道の先読みで除く」2行に分けた。前の版の判定の写し `scripts/ng_guard_legacy.py` にも同じ3行（ここを直さないと、前の版の規則が全部のコマンドに当たって、通した形をもう一度止める）
+  - **きっかけ**：開発中に `gh pr list --state all --search …` や `gh pr view <番号> --repo … --json …` が止められ、そのたびに本人へ聞く手間が出ていた（2026-12-04 本人承認「いいよ、その案で進めて」）
+  - **テスト**：`tests/test_ng_guard.py` に「T432 gh 読むだけ」を足した（通す28件・止める56件）。直しを一時的に戻した写しで、通す24件が落ちることを確かめた。既存のテストは全部通る
+- **書き換えの決まりの突き合わせ**：直す前に止めていた `gh pr|issue|release|gist|api|repo` の6つのうち、`release`・`gist`・`api`・`repo` は止めたまま、`pr`・`issue` は読むだけの道（上の8つ）を通すようにし、ほかの道は止めたまま。ほかの規則・例外・例文・数値は変えていない
+
 ## 1.0.0-beta.12 — 2026-11-25（外のリポジトリの「人に聞く」決まりを先に一覧にする・大きい仕事は数えてから分ける）
 
 **更新のあと**：何もしなければ今までどおり。開いている会話は、開き直すまで前のまま

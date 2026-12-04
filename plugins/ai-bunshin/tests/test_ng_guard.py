@@ -37,6 +37,31 @@ for t,p in [("Write",R+"/03_インプット/x.csv"),("Write",R+"/.claude/setting
     want="pass" if ("02_成果物" in p or p.endswith("CLAUDE.md")) else "STOP"  # 既にある config.json への内容なしの Write は、確かめられないので止める（T059）
     r=run(t,{k:p})
     if r!=want: fail+=1; print("PATH", r, "want", want, t, p.replace(R,"<R>"))
+# T432 gh は「読むだけ」（pr・issue の一覧と中身、run の一覧と中身）だけ通し、作る・コメント・マージ・api などは止める
+print("## T432 gh 読むだけ")
+GH_PASS=["gh pr list","gh pr view 12","gh pr diff 12","gh pr checks 12","gh pr status","gh issue list","gh issue view 3","gh issue status",
+"gh run list","gh run view 1234",
+"gh pr list --state all --search \"foo bar\" --limit 40 --json number,title --template '{{range .}}{{.number}}{{end}}'",
+"gh pr view 3308 --repo org/repo --json title,body 2>&1 | head -5",
+"cd /Users/x/work/repo && gh pr list --state open --limit 5",
+"cd /Users/x/work/repo && gh pr view 3308 --repo org/repo --json title 2>&1 | head -5",
+"gh pr view 1 --web","gh pr checks 1 --watch","gh pr diff 1 --name-only | head","gh issue list -R org/repo --label bug --json number",
+"gh run list --workflow x.yml --limit 3","gh run view 99 --log | tail -n 20","gh pr list | wc -l","gh pr list --json number | jq length",
+"/usr/local/bin/gh pr list","gh pr\tlist","gh   pr   view 5","echo $(gh pr list --json number)","gh pr list; gh pr view 1","gh pr list && gh issue list"]
+GH_STOP=["gh pr create","gh pr create --title x --body y","gh pr merge 1","gh pr merge 1 --merge","gh pr comment 1 -b x","gh pr review 1 --approve","gh pr close 1","gh pr reopen 1",
+"gh pr edit 1 --title x","gh pr ready 1","gh pr checkout 1","gh pr update-branch 1","gh pr lock 1","gh pr","gh pr list-x","gh pr list.","gh pr -R org/repo merge 1",
+"gh issue create","gh issue comment 1 -b x","gh issue close 1","gh issue reopen 1","gh issue edit 1","gh issue delete 1","gh issue transfer 1 org/other","gh issue develop 1","gh issue","gh issue pin 1",
+"gh api repos/o/r/pulls","gh api -X POST repos/o/r/issues","gh api graphql -f query=x","gh api repos/o/r/pulls --method DELETE",
+"gh release create v1","gh release list","gh release view v1","gh gist create a.txt","gh gist list","gh repo create x","gh repo view","gh repo clone o/r",
+"gh pr list && gh pr merge 1","gh pr view 1; gh issue comment 2 -b x","gh pr list | gh pr merge 1","gh pr list || gh pr close 1","gh pr view 1 & gh pr comment 1 -b x",
+"gh issue list && gh issue close 1","echo x; gh pr create","cd /x && gh pr list && gh pr merge 1","gh pr list\ngh pr merge 1","bash -c 'gh pr merge 1'","echo $(gh pr merge 1)",
+"gh pr list ; gh api repos/o/r","gh pr merge 1 2>&1 | head","/usr/local/bin/gh pr merge 1","gh pr\nlist","gh issue list-x","gh issue view.x"]
+for c in GH_PASS:
+    r=run("Bash",{"command":c})
+    if r!="pass": fail+=1; print("GH FALSEPOS",repr(c))
+for c in GH_STOP:
+    r=run("Bash",{"command":c})
+    if r!="STOP": fail+=1; print("GH MISS",repr(c))
 # 開発の置き場所（config の dev.projects と 05_開発/）の中だけ、その案件へのインストールを通す
 EXT=tempfile.mkdtemp(prefix="ngrepo_")
 os.makedirs(os.path.join(R,"設定"),exist_ok=True); os.makedirs(os.path.join(R,"05_開発","tool"),exist_ok=True)
