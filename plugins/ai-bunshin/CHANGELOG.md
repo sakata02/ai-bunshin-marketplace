@@ -16,7 +16,7 @@
 - **書き換えたもの**：`rules/details/tasks-json.md` の ID の行（「3桁連番・既存の最大番号 +1」→「`--next-id` が出した番号を使う」。**わざと変えた**：最大+1 を各 AI が数えるのが重なりの原因だったため）。`skills/intake`・`daily-review`・`daily-do` に番号は `--next-id` で出す、を1か所ずつ、`skills/daily-plan` に「未登録：」の行を拾って登録する、を1行。`templates/gitignore.txt` に `.id_ledger.lock`・`.id_ledger.pid`・`.tasks.json.migrate.lock` を足した（台帳 `.id_ledger.jsonl` は控えに入れる）
 - **追記（同じ版）**：`skills/intake` の 00（まとめて登録・AI のタスクへの切り出し）と、`skills/daily-review` のお願いの登録2か所（ルール変更の承認・明日の要件確認）にも、番号は `--next-id` で出す、を1行ずつ足した
 - **追記（同じ版・部下D の確かめから）**：
-  - `skills/daily-plan` と `rules/details/tasks-json.md` の「未登録：」の拾い方を決めた。探す範囲は `01_スプリント/*/do_log.md` の、行頭の日付が今日と直前の営業日の行。拾ったら do_log に `- YYYY-MM-DD 登録済み：◯◯ → T4xx` の1行を足す（元の行は直さない）。同じ「◯◯」の「登録済み：」の行がどの do_log.md にも無く、tasks.json にも同じ題名が無いものだけ登録する（二重登録を防ぐ）
+  - `skills/daily-plan` と `rules/details/tasks-json.md` の「未登録：」の拾い方を決めた。探す範囲は `01_スプリント/*/do_log.md` の全部（日付では絞らない）。拾ったら do_log に `- YYYY-MM-DD 登録済み：◯◯（YYYY-MM-DD の未登録の分）→ T4xx` の1行を足す（括弧の中は元の「未登録：」の行の日付。「◯◯」は一字も変えずに写す。元の行は直さない）。同じ日付・同じ「◯◯」の登録済みの行が無いものだけ拾って登録する（二重登録を防ぐ。tasks.json の題名とは照らさない：定例は毎回ほぼ同じ題名のため）。直前の営業日より前の日付の行を拾ったときは、本人に1行伝える
   - 待っても取れないときの案内：POSIX は kill の前に `! ps -p <PID> -o command=` で update_dashboard.py かを確かめてもらう（PID は別のプロセスに再利用されることがある）。Windows の `taskkill` の案内は外し、PID だけ出す。文末に「。」を足した
   - `scripts/auto/daily_cycle.sh`：「ID が重複」の判定を、その実行の開始より後ろのログだけにした（同じ日の別の段のログを見て、別の理由の失敗にも「ID の重なり」と通知するのを防ぐ）
   - `rules/commander.md` の定例の翌回分を登録する行に「番号は `--next-id` で出す」を1つ足した（`tests/test_rules_split.py` の T115_WORDING に同じ直しを足した）。`skills/intake`・`skills/daily-review` の入れ子の丸括弧を1段にした
