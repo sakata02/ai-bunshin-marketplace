@@ -2907,10 +2907,11 @@ def _id_wait_failed_message(pid_path):
         if os.name == "posix" and not _pid_alive(pid):
             msg += "（そのプロセスはもう終わっているかもしれません。少し待ってやり直してください）"
         elif os.name == "posix":
-            msg += f"止まっているなら `! kill {pid}` で止めてください（止まれば OS がロックを外します）。"
-        else:
-            msg += f"止まっているなら `! taskkill /PID {pid}` で止めてください（止まれば OS がロックを外します）。"
-    return msg + "番号が出なかったときは、最大+1 で登録せず、10秒あけて1回だけやり直してください"
+            # PID は別のプロセスに再利用されていることがある。止める前に、何のプロセスかを確かめてもらう
+            msg += (f"止まっているなら、先に `! ps -p {pid} -o command=` で update_dashboard.py かを確かめてから、"
+                    f"`! kill {pid}` で止めてください（止まれば OS がロックを外します）。")
+        # Windows は PID を出すだけ（止め方は案内しない）
+    return msg + "番号が出なかったときは、最大+1 で登録せず、10秒あけて1回だけやり直してください。"
 
 
 def issue_next_ids(count):

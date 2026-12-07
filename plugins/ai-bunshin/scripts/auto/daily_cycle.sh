@@ -109,6 +109,9 @@ COPY_WARN=$(printf '%s' "$SESSION_OUT" | grep -o '\[共通ルールの詳細フ�
 [ -n "$COPY_WARN" ] && log "警告 $COPY_WARN"
 
 # 営業日でなければ何もしない（祝日は tasks.json の holidays を使う）
+# この実行の開始より後ろのログだけを、あとで「ID が重複」の判定に使う（同じ日の別の段のログを見ない）
+LOG_START=$(wc -l < "$LOG" 2>/dev/null | tr -d ' ')
+LOG_START=${LOG_START:-0}
 CONTEXT=$(python3 "$DASH" $CTX < /dev/null 2>> "$LOG")
 HEAD=$(echo "$CONTEXT" | head -1)
 log "$HEAD"
@@ -217,7 +220,7 @@ case "$PHASE:$HEAD" in
   *:OPEN|do:*) ;;
   *)
     # タスクの番号（ID）の重なりで材料が取れなかったときだけ、通知とログの文を変える（止めたまま。直すのは会話で開いたとき。T421）
-    if tail -n 30 "$LOG" 2>/dev/null | grep -q 'ID が重複'; then
+    if tail -n +$((LOG_START + 1)) "$LOG" 2>/dev/null | grep -q 'ID が重複'; then
       log "ID の重なりで止まりました。会話で開けば直し方を案内します"
       notify "${LABEL}は、ID の重なりで止まりました。会話で開けば直し方を案内します（scripts/auto/logs/$TODAY.log）"
     else

@@ -320,7 +320,8 @@ def a_stuck_holder_means_about_ten_seconds_then_exit_1_with_the_pid():
         eq((r.returncode, r.stdout), (1, ""), "番号を出さない")
         assert 8 <= waited <= 20, f"待った時間が約10秒でない: {waited:.1f}"
         assert f"PID {p.pid}" in r.stderr, f"案内に持ち主の PID が出ていない: {r.stderr!r}"
-        assert f"kill {p.pid}" in r.stderr, "止め方の案内が無い"
+        assert f"ps -p {p.pid} -o command=" in r.stderr and f"kill {p.pid}" in r.stderr, "確かめ方と止め方の案内が無い"
+        assert "taskkill" not in r.stderr and r.stderr.strip().endswith("やり直してください。"), f"文末・Windows の案内: {r.stderr!r}"
         assert "最大+1 で登録せず" in r.stderr, "最大+1 に逃げない案内が無い"
         eq(open(pid_file, encoding="utf-8").read(), f"{p.pid}\n", "取れなかった実行が PID のファイルを書き換えない")
         eq(ledger_ids(home), None, "台帳は作らない")
@@ -381,6 +382,60 @@ def two_processes_take_fifty_each_and_all_hundred_differ():
     eq(len(set(ids)), 100, "全部違う")
     eq(sorted(ids), [f"T{n:03d}" for n in range(6, 106)], "連続している")
     eq(sorted(ledger_ids(home)), sorted(ids), "台帳に同じ100行")
+
+
+# 遅れを入れて同時に走らせる子（読みの途中で相手が割り込める窓を広げる。ロックを読みの前に外す壊し方だと、番号が重なる）
+SLOW_CHILD = r'''
+import sys, time
+sys.path.insert(0, {scripts!r})
+sys.argv = ["update_dashboard.py", "--next-id"]
+import update_dashboard as u
+orig = u._read_id_ledger
+def slow(p):
+    r = orig(p)
+    time.sleep(0.7)
+    return r
+u._read_id_ledger = slow
+sys.exit(u.main())
+'''.format(scripts=SCRIPTS)
+
+# 台帳への書き込みを数える子（N 行が1回の write であること）
+WRITE_COUNT_CHILD = r'''
+import json, os, sys
+sys.path.insert(0, {scripts!r})
+sys.argv = ["update_dashboard.py", "--next-id", "3"]
+import update_dashboard as u
+real = os.write
+hits = []
+def counting(fd, data):
+    if b'"id": "T' in bytes(data):
+        hits.append(bytes(data).count(b'"id": "T'))
+    return real(fd, data)
+os.write = counting
+rc = u.main()
+sys.stderr.write("WRITES " + json.dumps(hits) + "\n")
+sys.exit(rc)
+'''.format(scripts=SCRIPTS)
+
+
+@case
+def a_slow_read_does_not_let_two_runs_take_the_same_number():
+    home = make_home([T("T005")])
+    ps = [subprocess.Popen([sys.executable, "-c", SLOW_CHILD], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                           env=env_for(home), cwd=home) for _ in range(2)]
+    outs = [p.communicate(timeout=60) for p in ps]
+    eq([p.returncode for p in ps], [0, 0], f"どちらも成功 {[o[1] for o in outs]}")
+    eq(sorted(o[0].strip() for o in outs), ["T006", "T007"], "読みに遅れがあっても、2つの番号が違う（読み・決定・書き足しがロックの下）")
+    eq(sorted(ledger_ids(home)), ["T006", "T007"], "台帳に2行")
+
+
+@case
+def n_lines_are_written_in_one_write():
+    home = make_home([T("T005")])
+    r = subprocess.run([sys.executable, "-c", WRITE_COUNT_CHILD], capture_output=True, text=True, env=env_for(home), cwd=home)
+    eq((r.returncode, r.stdout), (0, "T006\nT007\nT008\n"), f"番号 {r.stderr}")
+    line = [l for l in r.stderr.splitlines() if l.startswith("WRITES ")]
+    eq(line, ["WRITES [3]"], "台帳への書き込みは1回で、3行まとめて")
 
 
 @case
@@ -604,6 +659,20 @@ def cycle_notice_changes_only_for_id_duplicates():
         eq(r.returncode, 1, f"{phase}（別の失敗）は止まる")
         text = open(notes, encoding="utf-8").read()
         assert "準備に失敗しました" in text and "ID の重なり" not in text, f"通知の文: {text!r}"
+
+
+@case
+def cycle_ignores_id_duplicate_lines_from_earlier_runs_the_same_day():
+    for phase in ("plan", "review"):
+        plugin, home, bindir, notes = make_cycle(f"old_{phase}", "ダッシュボード更新に失敗: 別の理由\n")
+        logs = os.path.join(home, "scripts", "auto", "logs")
+        os.makedirs(logs)
+        today = subprocess.run(["date", "+%Y%m%d"], capture_output=True, text=True).stdout.strip()
+        open(os.path.join(logs, f"{today}.log"), "w", encoding="utf-8").write("[09:00:00 plan] - ID が重複しています: T406（前の段のログ）\n")
+        r = run_cycle(plugin, home, bindir, phase)
+        eq(r.returncode, 1, f"{phase} は止まる")
+        text = open(notes, encoding="utf-8").read()
+        assert "準備に失敗しました" in text and "ID の重なり" not in text, f"前の段のログを拾って文を変えた: {text!r}"
 
 
 run_all()
