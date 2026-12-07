@@ -10,6 +10,7 @@
   python3 scripts/update_dashboard.py --plan-context     # 9時のプランニングの材料（1行目 OPEN/SKIP）
   python3 scripts/update_dashboard.py --review-context   # 17時の振り返り会議の材料（1行目 OPEN/SKIP）
   python3 scripts/update_dashboard.py --task T001 T002    # 指定のタスクだけを JSON で出す（読むだけ。何も書かない）
+  python3 scripts/update_dashboard.py --next-id [N]       # 新しいタスクの番号を N 個出す（台帳に書き足す。tasks.json は書かない）
 """
 import argparse
 import heapq
@@ -23,6 +24,16 @@ import sys
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+
+# タスクの番号を出す口（--next-id）の排他ロックに使う。POSIX は fcntl、Windows は msvcrt（どちらかだけが入る）
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 # openpyxl は Excel（タスク管理.xlsx）を作るときだけ使う。入っていない環境でも、タスクボード・お願いの一覧・hook の出力は止めない
 try:
@@ -2570,17 +2581,39 @@ def validate_shape(data):
     return errors
 
 
+def _task_brief(t, nth):
+    """重なりの文の1件ぶん：何件目・題名の頭20文字・status・assignee（あれば created）。どちらが後から足されたかは言わない。"""
+    title = " ".join(str(t.get("title", "")).split())
+    title = title[:20] + ("…" if len(title) > 20 else "")
+    text = f"{nth}件目『{title}』{t.get('status') or '未設定'}・{t.get('assignee') or '未設定'}"
+    if t.get("created"):
+        text += f"・created {t.get('created')}"
+    return text
+
+
+def duplicate_id_message(tid, first, second, nth):
+    """ID が重なったときの文（T421）。2件の中身と、付け替え先は --next-id で出すこと（手で選ばない）を案内する。
+    付け替え先の番号そのものは入れない（検査のたびに台帳へ書くと欠番が増えるため）。どちらが後かは言い切らない（tasks.json の並びは足した順ではない）。"""
+    return (f"ID が重複しています: {tid}（{_task_brief(first, 1)}／{_task_brief(second, nth)}）。"
+            f"片方を付け替えるときは、番号を `--next-id` で出す（手で選ばない）。"
+            f"depends_on・related・note・daily_sprints の中の {tid} も確かめる")
+
+
 def validate(data):
     errors = validate_shape(data)
     if errors:
         return errors
     ids = set()
+    seen = {}   # id → その ID で最初に見つけたタスクと、同じ ID が何件目か（重なりの文に2件の中身を出すため）
     for t in data.get("tasks", []):
         for key in ("id", "title", "status"):
             if key not in t:
                 errors.append(f"{t.get('id', '?')}: '{key}' がありません")
         if t.get("id") in ids:
-            errors.append(f"ID が重複しています: {t.get('id')}")
+            seen[t.get("id")][1] += 1
+            errors.append(duplicate_id_message(t.get("id"), seen[t.get("id")][0], t, seen[t.get("id")][1]))
+        else:
+            seen[t.get("id")] = [t, 1]
         ids.add(t.get("id"))
         if t.get("status") not in STATUSES:
             errors.append(f"{t.get('id')}: ステータス '{t.get('status')}' は {STATUSES} のいずれかにしてください")
@@ -2700,6 +2733,246 @@ def _take_migrate_lock(lock):
             f.write(str(os.getpid()))
         return True
     return False
+
+
+# ---------- タスクの番号を出す口（--next-id。T421） ----------
+# 新しいタスクの番号は、ここが出して台帳（.id_ledger.jsonl）に書いた番号だけを使う（最大+1 を各 AI が数えない）。
+# 守り方：①ロック（.id_ledger.lock）を OS の排他ロックで掛け、②その間に「tasks.json の最大」と「台帳の最大」の大きい方+1 を決めて
+# 台帳に書き足し、③ロックを外してから番号を出す。止まったロックは持ち主のプロセスが終われば OS が外す（古いかを調べて取り直す処理は持たない）。
+# 移しのロック（_take_migrate_lock）とは別物で、そちらは変えない。
+# ロックのファイルは消さずに置き、中身は空のまま（Windows の msvcrt.locking は、ロックした範囲を他の実行が読めないため）。
+# 外から消されたとき（git clean や人の片づけ）は、持っている実行と、作り直して取る実行が別のファイルに掛けて同時に取れうる。
+# 掛けている間のごく短い窓でしか起きないので、検出の処理は持たない（設計 T421 低4。普通の運用では起きない）。
+ID_LEDGER_NAME = ".id_ledger.jsonl"
+ID_LOCK_NAME = ".id_ledger.lock"
+ID_PID_NAME = ".id_ledger.pid"
+ID_LOCK_TRIES = 50          # 0.2 秒おきに最大 50 回（約10秒）
+ID_LOCK_INTERVAL = 0.2
+ID_COUNT_MAX = 20
+_ID_RE = re.compile(r"T([0-9]+)", re.ASCII)
+_O_BINARY = getattr(os, "O_BINARY", 0)   # Windows で改行を変換させない
+
+
+class IdIssueError(Exception):
+    """番号を出せない理由（本人・AI に見せる日本語）。"""
+
+
+def _id_number(value):
+    """"T423" → 423。T の後ろが数字だけのもの以外は None。"""
+    m = _ID_RE.fullmatch(value) if isinstance(value, str) else None
+    return int(m.group(1)) if m else None
+
+
+def _tasks_max_number(data):
+    tl = data.get("tasks")
+    if not isinstance(tl, list):
+        raise IdIssueError("tasks.json の tasks が一覧の形ではないため、番号を出せません")
+    nums = [_id_number(t.get("id")) for t in tl if isinstance(t, dict)]
+    return max([n for n in nums if n is not None], default=0)
+
+
+def _read_id_ledger(path):
+    """台帳（1行1件の JSON）を読む。戻り値は（最大の番号か None、読めない行の数、台帳があるか）。
+    読めない行（途中で切れた行・手で書き換えた行）は飛ばす。台帳の中身は書き換えない。"""
+    try:
+        raw = Path(path).read_bytes()
+    except FileNotFoundError:
+        return None, 0, False
+    except OSError as e:
+        raise IdIssueError(f"台帳（{ID_LEDGER_NAME}）を読めませんでした（{type(e).__name__}）")
+    best, skipped = None, 0
+    for line in raw.split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            n = _id_number(json.loads(line.decode("utf-8")).get("id"))
+        except (ValueError, AttributeError):   # UnicodeDecodeError・JSONDecodeError は ValueError。{ } でない行は AttributeError
+            n = None
+        if n is None:
+            skipped += 1
+        else:
+            best = n if best is None else max(best, n)
+    return best, skipped, True
+
+
+def _append_id_ledger(path, ids):
+    """台帳に N 行を1回の書き込みで足す（途中で落ちても、切れた行が残るのは最後の1行だけ）。
+    最後の1バイトが改行でなければ（前の書き足しが途中で切れた）、改行から書く。"""
+    at = current_now().strftime("%Y-%m-%d %H:%M")
+    by = "auto" if os.environ.get("AI_BUNSHIN_AUTO_RUN") else "chat"
+    body = "".join(json.dumps({"id": i, "at": at, "by": by}, ensure_ascii=False) + "\n" for i in ids).encode("utf-8")
+    prefix = b""
+    try:
+        with open(path, "rb") as f:
+            if f.seek(0, os.SEEK_END) > 0:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    prefix = b"\n"
+    except FileNotFoundError:
+        pass
+    data = prefix + body
+    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_BINARY, 0o644)
+    try:
+        if os.write(fd, data) != len(data):
+            raise OSError("台帳に最後まで書けませんでした")
+        try:
+            os.fsync(fd)   # 書いたことを確かめてから番号を出す（できない環境では飛ばす）
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+
+def _id_lock_try(fd):
+    """排他ロックを1回だけ試す。取れたら True。POSIX は flock、Windows は先頭の1バイトに msvcrt.locking。"""
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)   # msvcrt.locking は今の位置から数える。いつも先頭の1バイトに掛ける
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _id_lock_acquire(lock_path):
+    """ロックを取る。取れなければ 0.2 秒おきに最大 50 回（約10秒）待つ。取れたら fd、取れなければ None。
+    fd は子のプロセスに渡さない（os.open の fd は Python 3.4 から既定で渡らない。念のため明示する）。"""
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | _O_BINARY, 0o600)
+    try:
+        os.set_inheritable(fd, False)
+        for i in range(ID_LOCK_TRIES):
+            if _id_lock_try(fd):
+                return fd
+            if i < ID_LOCK_TRIES - 1:
+                time.sleep(ID_LOCK_INTERVAL)
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+    return None
+
+
+def _id_lock_release(fd):
+    """ロックを外してから閉じる。Windows は、閉じるだけだと外れるまでに時間がかかることがあるので、先頭に戻って LK_UNLCK してから閉じる。"""
+    try:
+        if msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        elif fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass   # 外せなくても閉じる（閉じれば、持ち主が終わるときに OS が外す）
+    finally:
+        os.close(fd)
+
+
+def _id_pid_write(pid_path):
+    """案内のために、自分の PID を別のファイルに書く（ロックを取った後だけ呼ぶ）。PID＋改行を1回の書き込みで。
+    書けなくても番号は出す（案内のファイルの失敗で止めない）。"""
+    try:
+        fd = os.open(str(pid_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o644)
+        try:
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _id_pid_read(pid_path):
+    """案内のためだけに PID を読む（ロックなし。番号の決定には使わない）。数字＋改行で終わる完全な形だけを PID にし、
+    空・途中で切れた・読めないときは None（PID 不明）。"""
+    try:
+        raw = Path(pid_path).read_bytes()
+    except OSError:
+        return None
+    m = re.fullmatch(rb"([0-9]{1,10})\n", raw)
+    return int(m.group(1)) if m else None
+
+
+def _id_wait_failed_message(pid_path):
+    pid = _id_pid_read(pid_path)
+    secs = round(ID_LOCK_INTERVAL * (ID_LOCK_TRIES - 1))
+    msg = f"番号を出せませんでした：ほかの実行が約{secs}秒たっても、番号の台帳を離しません。"
+    if pid is None:
+        msg += "持ち主の PID は分かりません。"
+    else:
+        msg += f"いま番号を出しているのはおそらく PID {pid} です。"
+        # os.kill(pid, 0) は Windows ではプロセスを終了させてしまうので、生きているかの確認は POSIX だけ
+        if os.name == "posix" and not _pid_alive(pid):
+            msg += "（そのプロセスはもう終わっているかもしれません。少し待ってやり直してください）"
+        elif os.name == "posix":
+            msg += f"止まっているなら `! kill {pid}` で止めてください（止まれば OS がロックを外します）。"
+        else:
+            msg += f"止まっているなら `! taskkill /PID {pid}` で止めてください（止まれば OS がロックを外します）。"
+    return msg + "番号が出なかったときは、最大+1 で登録せず、10秒あけて1回だけやり直してください"
+
+
+def issue_next_ids(count):
+    """--next-id：新しい番号を count 個、1行に1つずつ標準出力に出す。台帳に書き足す。
+    tasks.json・Excel・ボードは書かない（validate も通さない：重なっている最中でも、JSON として読めれば番号が出る）。
+    ほかの文は標準エラーに出す。出せなかったときは終了コード 1。"""
+    base = TASKS_JSON.parent
+    lock_path, pid_path, ledger_path = base / ID_LOCK_NAME, base / ID_PID_NAME, base / ID_LEDGER_NAME
+    try:
+        fd = _id_lock_acquire(lock_path)
+    except OSError as e:
+        print(f"番号を出せませんでした：ロックのファイルを開けませんでした（{type(e).__name__}）。00_タスク管理/data/ に書けるか確かめてください。"
+              "最大+1 で登録せず、本人に伝えてください", file=sys.stderr)
+        return 1
+    if fd is None:
+        print(_id_wait_failed_message(pid_path), file=sys.stderr)
+        return 1
+    ids, notes, error = None, [], None
+    try:   # ここから _id_lock_release までが、ロックの下（PID の書き直し・読み・番号の決定・書き足しを全部入れる）
+        _id_pid_write(pid_path)
+        try:
+            data = load_tasks(TASKS_JSON, normalize=False)
+        except BadFile as e:
+            raise IdIssueError(f"{e}（番号を出していません）")
+        top_tasks = _tasks_max_number(data)
+        top_ledger, skipped, _ = _read_id_ledger(ledger_path)
+        start = max(top_tasks, top_ledger or 0) + 1
+        ids = [f"T{start + i:03d}" for i in range(count)]   # 999 を超えたら T1000（桁が増える）
+        _append_id_ledger(ledger_path, ids)
+        if skipped:
+            notes.append(f"台帳（{ID_LEDGER_NAME}）に読めない行が {skipped} 行ありました（飛ばして続けました。台帳は書き換えていません）")
+    except IdIssueError as e:
+        ids, error = None, str(e)
+    except OSError as e:
+        ids, error = None, (f"番号を出せませんでした：台帳に書けませんでした（{type(e).__name__}）。00_タスク管理/data/ に書けるか確かめてください。"
+                            "最大+1 で登録せず、本人に伝えてください")
+    finally:
+        _id_lock_release(fd)
+    if error:
+        print(error, file=sys.stderr)
+        return 1
+    for n in notes:
+        print(n, file=sys.stderr)
+    print("\n".join(ids))   # ロックを外した後に出す（出す前に落ちても台帳に行があるので、次の人と重ならない。欠番になるだけ）
+    return 0
+
+
+def unissued_id_notice():
+    """hook の知らせ（T421 D4）：tasks.json の T 番号の最大が台帳の最大より大きいとき、1行を返す。そうでなければ None。
+    台帳が無いとき（入れた直後）・台帳に読める行が無いときは比べない。ロックは取らず、台帳は読むだけ（止めない知らせなので待たない）。"""
+    try:
+        base = TASKS_JSON.parent
+        top_ledger, _skipped, exists = _read_id_ledger(base / ID_LEDGER_NAME)
+        if not exists or top_ledger is None:
+            return None
+        top_tasks = _tasks_max_number(load_tasks(TASKS_JSON, normalize=False))
+    except Exception:   # 知らせのせいで hook を止めない
+        return None
+    if top_tasks > top_ledger:
+        return (f"[番号の知らせ] T{top_tasks:03d} は `--next-id` で出した番号ではありません（重なりの恐れ）。"
+                "新しい番号は update_dashboard.py の `--next-id` で出してください（止めてはいません）")
+    return None
 
 
 def _make_backup(path, today, raw):
@@ -2964,6 +3237,17 @@ def main():
                               + ("直らなければ、この文面とログを AI に見せてください" if logged else "直らなければ、この文面を AI に見せてください"), _Mode, 1)
 
 
+def id_count(text):
+    """--next-id の個数。1〜ID_COUNT_MAX の整数。"""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"個数は 1〜{ID_COUNT_MAX} の整数にしてください（今は {text!r}）")
+    if not 1 <= n <= ID_COUNT_MAX:
+        raise argparse.ArgumentTypeError(f"個数は 1〜{ID_COUNT_MAX} の整数にしてください（今は {text!r}）")
+    return n
+
+
 def _main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--hook", action="store_true", help="PostToolUse hook として実行")
@@ -2976,6 +3260,9 @@ def _main():
     ap.add_argument("--today-status", action="store_true", help="今日の日次スプリントの status を表示（なければ空）")
     ap.add_argument("--task", nargs="+", metavar="T0XX",
                     help="指定のタスクだけを JSON で表示（読むだけ。tasks.json・Excel・ボードなど何も書かない。無い ID は知らせて終了コード1）")
+    ap.add_argument("--next-id", nargs="?", const=1, default=None, type=id_count, metavar="N",
+                    help="新しいタスクの番号を N 個（省略は1個）出す。1行に1つ。台帳（.id_ledger.jsonl）に書き足す。"
+                         "tasks.json・Excel・ボードは書かない。新しいタスクの番号は、必ずこれで出す")
     args = ap.parse_args()
     today = args.today or date.today()
     global _NOW_OVERRIDE
@@ -3026,6 +3313,9 @@ def _main():
     if args.task:
         return show_tasks(args.task)
 
+    if args.next_id is not None:   # CONFIG_ERROR・validate より前（重なっている最中でも、JSON として読めれば番号が出る）
+        return issue_next_ids(args.next_id)
+
     if CONFIG_ERROR:   # 設定が読めないまま既定値で進めると、別の名前のファイルを作ってしまう。案内を出して止まる（hook は止めない）
         if args.hook:   # ただし tasks.json も壊れているときは、config が壊れていても伝える（終了コード 2＝Claude に直させる）
             try:
@@ -3060,6 +3350,10 @@ def _main():
     text = summary_text(ctx, with_ids=not (args.session or args.hook)) + (f"\n{note}" if note and not args.hook else "")
     if ctx.get("migrated"):
         text += f"\n{ctx['migrated']}"
+    if args.hook:   # --next-id で出していない番号の知らせ（止めない。まとめの先頭に1行）
+        id_notice = unissued_id_notice()
+        if id_notice:
+            text = id_notice + "\n" + text
     if args.session:
         # 共通の指揮官ルールは .claude/rules/ai-bunshin-common.md に写す（自動で読み込まれる）
         sync_problems, sync_state = [], {}

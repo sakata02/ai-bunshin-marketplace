@@ -23,6 +23,10 @@ __pycache__/
 # 自動実行のロック（毎日変わる）
 scripts/auto/.lock
 00_タスク管理/data/tasks.json.bak_*
+# タスクの番号を出す口（--next-id）のロックと PID の案内（毎回変わる。台帳 .id_ledger.jsonl は控えに入れる）と、tasks.json の移しのロック
+00_タスク管理/data/.id_ledger.lock
+00_タスク管理/data/.id_ledger.pid
+00_タスク管理/data/.tasks.json.migrate.lock
 scripts/auto/last_success_*.txt
 scripts/auto/last_timeout.txt
 .*.tmp

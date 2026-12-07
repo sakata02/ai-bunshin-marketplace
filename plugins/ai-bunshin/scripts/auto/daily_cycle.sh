@@ -216,7 +216,13 @@ case "$PHASE:$HEAD" in
     exit 0 ;;
   *:OPEN|do:*) ;;
   *)
-    notify "${LABEL}の準備に失敗しました（scripts/auto/logs/$TODAY.log）"
+    # タスクの番号（ID）の重なりで材料が取れなかったときだけ、通知とログの文を変える（止めたまま。直すのは会話で開いたとき。T421）
+    if tail -n 30 "$LOG" 2>/dev/null | grep -q 'ID が重複'; then
+      log "ID の重なりで止まりました。会話で開けば直し方を案内します"
+      notify "${LABEL}は、ID の重なりで止まりました。会話で開けば直し方を案内します（scripts/auto/logs/$TODAY.log）"
+    else
+      notify "${LABEL}の準備に失敗しました（scripts/auto/logs/$TODAY.log）"
+    fi
     exit 1 ;;
 esac
 

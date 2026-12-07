@@ -28,6 +28,7 @@ Bash は `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/update_dashboard.py" …` だ�
 2. 1行目が `SKIP: …` なら、何もせずに終わる
 3. `04_ナレッジ/判断基準.md`、改善ログの「実施中の Try」（`04_ナレッジ/改善ログ.md` の `## 実施中の Try` の部分だけ。全体は開かない）、前日の `daily/*_振り返り.md` の `## 明日の Try` と `## 明日の要件確認` の2つの部分だけを読む（見出しを `Grep` で探して、その部分だけ Read する。ファイルは全体を開かない。前回の持ち越しは `--plan-context` の出力にある。ほかの部分（①〜④・反論ラウンド・ルール変更の承認など）は、この計画では使わない。必要になったときだけ、その部分を読む）
 4. 前日に出した要件確認のお願い（kind 確認）に、本人の返事があるかを tasks.json の note と受け入れ条件で確かめる（朝の自動計画は会話を読めないため、tasks.json に書かれたものだけが伝わる）
+   - 続けて、今日の do_log と前日までの do_log（`01_スプリント/` の今のスプリントのもの）の「未登録：」の行（`--next-id` が出なかった日の記録。`.claude/ai-bunshin-details/tasks-json.md` の ID の行）を `Grep` で探し、見つかった分は `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/update_dashboard.py" --next-id` で番号を出して登録する（do_log の行は直さず、登録したことを do_log に1行足す）
 5. **S### の確認**（`/ai-bunshin:sprint` の「0. 準備」の3と同じ手順。自動実行でも動くよう、Read・Edit・Write と update_dashboard.py だけを使う）。tasks.json の `sprints` が1つも無い、または今の S### の `end` が今日より前なら、先にこれを行ってから計画に入る：
    1. 今の S### があれば `status: "完了"` にし、`retro` に一言を書く（その期間の `daily/` の振り返りから）
    2. 次の S### を決める。番号は最大の番号 +1。ゴールは、指揮官がバックログの上位から1文で決める（プロダクトオーナーの仕事。本人には聞かない）。`start`・`end` は1週間の期間にする（`YYYY-MM-DD`。形が違うとスクリプトが止まる）

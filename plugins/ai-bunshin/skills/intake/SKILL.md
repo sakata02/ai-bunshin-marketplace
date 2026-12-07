@@ -77,7 +77,7 @@ tasks.json に登録する前に、先に `.claude/ai-bunshin-details/tasks-json
 4. 部署・業務の重要度（判断基準.md）
 5. 小さくすぐ終わるもの
 
-新しいタスクを tasks.json に追加し、**全タスクの `priority` を 1 から振り直す**（重複させない）。
+新しいタスクの番号は `--next-id` で出す（`.claude/ai-bunshin-details/tasks-json.md` の ID の行。自分で最大+1 を数えない）。出た番号で、新しいタスクを tasks.json に追加し、**全タスクの `priority` を 1 から振り直す**（重複させない）。
 
 ## 4. 完了予定日を計算して回答する
 
