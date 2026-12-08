@@ -2736,54 +2736,246 @@ def checker_roots(root, now=None):
 
 
 def _inplace_files(args):
-    """sed -i・perl -i・ruby -i の書き換える相手のファイル（スクリプトの文字列は除く。write_targets はスクリプトも先に数えるので、
-    checker の縛りでは、台本を sed -i で直す普通の使い方が止まってしまう）。"""
-    files, skip, from_opt = [], False, False
+    """sed -i・perl -i・ruby -i の書き換える相手のファイル。スクリプトの文字列は除く（write_targets はスクリプトも先に数えるので、
+    台本を sed -i で直す普通の使い方が止まってしまう）。スクリプトの渡し方：-e X・-eX・-es/a/b/・-pe X・-pes/a/b/・--expression X・
+    --expression=X・-f X・-fX・--file X・--file=X。-i のあとの文字は拡張子（-i.bak・-ie・-pie）。
+    スクリプトを分けられなかった形（見たことのない文字が混じる）は、すべての語を相手に数える（止める側）。"""
+    files, skip, from_opt, unsure = [], False, False, False
     for x in args:
         if skip:
             skip = False
             continue
         if x in ("-e", "-f", "--expression", "--file"):
             from_opt, skip = True, True
+        elif x.startswith(("--expression=", "--file=")):
+            from_opt = True
+        elif x.startswith("--"):
+            continue
         elif x.startswith("-") and x != "-":
-            if re.match(r"^-[A-Za-z]*[ef]$", x):  # -ne・-pe など、最後が e・f のまとまり：次の語がスクリプト
-                from_opt, skip = True, True
+            for k, c in enumerate(x[1:], 1):
+                if c == "i":
+                    break  # 残りは拡張子
+                if c in "ef":
+                    from_opt = True
+                    skip = (k == len(x) - 1)  # 語尾が e・f なら次の語がスクリプト。続きがあればそれがスクリプト
+                    break
+                if not c.isalnum():
+                    unsure = True
+                    break
         elif x:
             files.append(x)
+    if unsure:
+        return [x for x in args if x and not x.startswith("-")]
     return files if from_opt else files[1:]
 
 
+GIT_READ_ONLY = {"status", "diff", "log", "show", "blame", "rev-parse", "ls-files", "grep", "cat-file"}
+GIT_BRANCH_FLAGS = {"-a", "-r", "-v", "-vv", "-l", "--list", "--show-current", "--all", "--remotes", "--verbose", "--no-color", "--color"}
+GIT_BRANCH_PREFIXES = ("--sort=", "--format=", "--contains=", "--no-contains=", "--merged=", "--no-merged=", "--points-at=", "--abbrev=")
+
+
+def _git_parts(p):
+    """git のコマンドの (サブコマンド, そのあとの語, 今いる場所)。-C は今いる場所に反映する。"""
+    a, cwd, k, sub = p.args, p.cwd, 0, ""
+    while k < len(a):
+        x = a[k]
+        if x == "-C" and k + 1 < len(a):
+            cwd = os.path.join(cwd, os.path.expanduser(a[k + 1])) if not os.path.isabs(os.path.expanduser(a[k + 1])) else os.path.expanduser(a[k + 1])
+            k += 2
+        elif x in ("-c", "--git-dir", "--work-tree", "--namespace") and k + 1 < len(a):
+            k += 2
+        elif x.startswith("-"):
+            k += 1
+        else:
+            sub = x
+            break
+    return sub, a[k + 1:], cwd
+
+
+def _git_read_only(sub, rest):
+    """読むだけの git か（全体一致。ここにない書き換え系・知らないサブコマンドは読むだけとみなさない）。"""
+    if any(x.startswith(GIT_BAD_LONG) for x in rest):
+        return False
+    if sub == "":
+        return True  # git --version・git --help
+    if sub in GIT_READ_ONLY:
+        return True
+    if sub == "branch":
+        listing = any(x in ("-l", "--list") for x in rest)
+        return all(x in GIT_BRANCH_FLAGS or x.startswith(GIT_BRANCH_PREFIXES) or (listing and not x.startswith("-")) for x in rest)
+    if sub == "worktree":
+        pos = [x for x in rest if not x.startswith("-")]
+        return pos[:1] == ["list"] and all(x in ("list", "--porcelain", "-z", "--verbose", "-v") for x in rest)
+    return False
+
+
+SED_W_FLAG = re.compile(r"s(.)(?:(?!\1).)*\1(?:(?!\1).)*\1[gpIiMmeE0-9]*[wW][ \t]*([^\s;}]+)")
+SED_W_CMD = re.compile(r"(?:^|[;{}\n]|[0-9$/])[ \t]*[wW][ \t]+([^\s;}]+)")
+AWK_REDIR = re.compile(r">{1,2}[ \t]*\"([^\"\n]+)\"")
+ZIP_VALUE_OPTS = {"-b", "-n", "-t", "-tt", "-P", "-O", "-x", "-i", "-z", "-fz", "-ll"}
+
+
+def checker_extra_targets(p):
+    """write_targets が数えていない「出力の先」（tar c・zip・sort -o・split・gzip 系・sed の w・awk のリダイレクト・git clone）と、
+    読むだけでない git。(出力の先のリスト [(文字列, 基準の場所)], 読むだけでない git か)。node -e・python -c など読めない台本の中は見ない。"""
+    c, a, base = p.cmd, p.args, p.cwd
+    out, bad_git = [], False
+    na = _nonopt(a)
+    if c in ("tar", "bsdtar", "gtar"):
+        flags = "".join(x.lstrip("-") for x in a if re.match(r"^-[A-Za-z]+$", x))
+        if a and re.match(r"^[A-Za-z]+$", a[0]):
+            flags += a[0]
+        fval = _opt_value(a, ("-f",), ("--file",))
+        if fval is None and "f" in flags:  # czf out.tgz・-czf out.tgz：まとまりのあとの語
+            for k, x in enumerate(a):
+                if re.match(r"^-?[A-Za-z]*f[A-Za-z]*$", x) and (x.startswith("-") or k == 0) and k + 1 < len(a):
+                    fval = a[k + 1]
+                    break
+        if any(ch in flags for ch in "cru") or any(x in ("--create", "--append", "--update") for x in a):
+            out.append(fval if fval else "")
+            if fval == "-":
+                out.pop()
+    elif c == "zip":
+        i, vals = 0, []
+        while i < len(a):
+            x = a[i]
+            if x in ZIP_VALUE_OPTS:
+                i += 2
+                continue
+            if x.startswith("-") and x != "-":
+                i += 1
+                continue
+            vals.append(x)
+            i += 1
+        if vals and vals[0] != "-":
+            out.append(vals[0])
+    elif c == "sort":
+        v = _opt_value(a, ("-o",), ("--output",))
+        if v:
+            out.append(v)
+    elif c == "split":
+        pos, i = [], 0
+        while i < len(a):
+            if a[i] in ("-l", "-b", "-C", "-n", "-a", "-t", "--lines", "--bytes", "--number", "--suffix-length", "--additional-suffix"):
+                i += 2
+                continue
+            if not a[i].startswith("-") or a[i] == "-":
+                pos.append(a[i])
+            i += 1
+        out.append(pos[1] if len(pos) >= 2 else "x")
+    elif c in ("gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzstd", "compress", "uncompress"):
+        if not any(x in ("-c", "--stdout", "--to-stdout", "-l", "--list", "-t", "--test") for x in a):
+            out += na
+    elif c == "sed":
+        scripts, k = [], 0
+        while k < len(a):
+            if a[k] in ("-e", "--expression") and k + 1 < len(a):
+                scripts.append(a[k + 1])
+                k += 2
+                continue
+            if a[k].startswith("--expression="):
+                scripts.append(a[k].split("=", 1)[1])
+            elif re.match(r"^-[A-Za-z]*e.+", a[k]) and not a[k].startswith("--"):
+                scripts.append(re.sub(r"^-[A-Za-z]*?e", "", a[k], count=1))
+            k += 1
+        if not scripts and na:
+            scripts = [na[0]]
+        for sc in scripts:
+            out += [m.group(2) for m in SED_W_FLAG.finditer(sc)] + [m.group(1) for m in SED_W_CMD.finditer(sc)]
+    elif c in ("awk", "gawk", "mawk", "nawk"):
+        for x in a:
+            out += AWK_REDIR.findall(x)
+        if "inplace" in a:
+            out += na[1:]
+    elif c == "git":
+        sub, rest, gcwd = _git_parts(p)
+        if sub == "clone":
+            pos = [x for x in rest if not x.startswith("-")]
+            if len(pos) >= 2:
+                out.append(pos[1])
+            elif pos:
+                nm = os.path.basename(pos[0].rstrip("/"))
+                out.append((nm[:-4] if nm.endswith(".git") else nm) or ".")
+            base = gcwd
+        elif not _git_read_only(sub, rest):
+            # 書き換える git。作業用コピー（/tmp・$TMPDIR の中）の中なら何でもよい。そうでなければ止める
+            if not any(is_under(_real_nfc(gcwd), r) for r in temp_roots()):
+                bad_git = True
+    return [(t, base) for t in out if t], bad_git
+
+
+def temp_roots():
+    out = {_real_nfc("/tmp")}
+    tmp = os.environ.get("TMPDIR")
+    if tmp:
+        out.add(_real_nfc(tmp))
+    try:
+        import tempfile
+        out.add(_real_nfc(tempfile.gettempdir()))
+    except Exception:
+        pass
+    return out
+
+
+CHECKER_GIT_LABEL = "確かめる人（checker）の git は読むだけのもの（status・diff・log・show・blame など）か、/tmp の作業用コピーの中だけ"
+CHECKER_VAR_LABEL = "確かめる人（checker）の書き込み先か cd の行き先に変数・コマンド置換（$・`）があり、行き先を読み切れない（$TMPDIR だけは使える）"
+CHECKER_NUL_LABEL = "確かめる人（checker）のコマンドに NUL（\\x00）が含まれている"
+
+
+def _has_var(t):
+    return "$" in t or "`" in t
+
+
 def checker_write_targets(payload, root):
-    """書き込む先（実体のパス）のリスト。(先のリスト, 読み切れなかったか)。"""
+    """書き込む先（実体のパス）のリスト。(先のリスト, 止めるラベル or None)。ラベルがあるときは先に関わらず止める。"""
     tool = payload.get("tool_name", "")
     inp = payload.get("tool_input") or {}
     if tool in WRITE_TOOLS:
         path = inp.get("file_path") or inp.get("notebook_path") or ""
         if not path:
-            return [], False
+            return [], None
         base = base_cwd(payload, root)
-        return [_real_nfc(f) for f in path_forms(path, base)], False
+        return [_real_nfc(f) for f in path_forms(path, base)], None
     if tool != "Bash":
-        return [], False
+        return [], None
     full = inp.get("command", "")
     if not isinstance(full, str):
-        return [], False
+        return [], None
+    if "\x00" in full:
+        return [], CHECKER_NUL_LABEL
     flat = normalize(full)
+    tmp = os.environ.get("TMPDIR")
+    if "$TMPDIR" in flat or "${TMPDIR}" in flat:
+        if not tmp:
+            return [], CHECKER_VAR_LABEL
+        flat = flat.replace("${TMPDIR}", tmp).replace("$TMPDIR", tmp)  # 先頭が $TMPDIR の書き込み先を、hook の環境変数 TMPDIR で比べる
     an = analyze(flat, base_cwd(payload, root))
     if an.unreadable or an.too_long:
-        return [], bool(WRITE_WORDS.search(flat))
+        return [], (CHECKER_UNREADABLE_LABEL if WRITE_WORDS.search(flat) else None)
     out = []
     for p in an.parts:
+        if p.cmd in ("cd", "pushd") and any(_has_var(x) for x in p.args):
+            return [], CHECKER_VAR_LABEL  # cd の行き先が読めないと、そのあとの相対パスの行き先が読めない
         items = write_targets(p)
         if p.cmd in ("sed", "perl", "ruby") and any(re.match(r"^-[A-Za-z]*i", x) or x.startswith("--in-place") for x in p.args):
             items = [(t, p.cwd) for t in _inplace_files(p.args)] + [(t, p.cwd) for t in p.redirs]
+        extra, bad_git = checker_extra_targets(p)
+        if bad_git:
+            return [], CHECKER_GIT_LABEL
+        if p.cmd in ("tar", "bsdtar", "gtar", "zip", "sort", "split", "gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzstd",
+                     "compress", "uncompress", "sed", "awk", "gawk", "mawk", "nawk", "git"):
+            items = list(items) + extra
         for text, base in items:
+            if _has_var(text):
+                return [], CHECKER_VAR_LABEL
             for w in word_texts(text):
                 if w in NULL_SINKS or re.fullmatch(r"/dev/fd/\d+", w):
                     continue
+                if _has_var(w):
+                    return [], CHECKER_VAR_LABEL
                 for f in to_paths(w, base):
                     out.append(_real_nfc(f))
-    return out, False
+    return out, None
 
 
 def log_checker_write(root, tool, targets, agent_type):
@@ -2812,10 +3004,10 @@ def checker_overlay(payload, res):
         return res  # 本人のフォルダの外：結果の置き場の記録が無いので、今のまま
     if res is not None and res[0] == "allow" and res[1] not in CHECKER_ALLOW_LABELS and not res[1].startswith(CHECKER_ALLOW_PREFIXES):
         return "deny", res[1], res[2], res[3]  # 許可する例外は、削除・プロセスの停止の形だけ（R12）
-    targets, unreadable = checker_write_targets(payload, root)
+    targets, stop_label = checker_write_targets(payload, root)
     tool = payload.get("tool_name")
-    if unreadable:
-        return "deny", CHECKER_UNREADABLE_LABEL, str((payload.get("tool_input") or {}).get("command", ""))[:200], root
+    if stop_label:
+        return "deny", stop_label, str((payload.get("tool_input") or {}).get("command", "")).replace("\x00", "\\x00")[:200], root
     if not targets:
         return res
     ok = checker_roots(root)

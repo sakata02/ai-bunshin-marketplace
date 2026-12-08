@@ -285,8 +285,9 @@ def test_b23_nfd_path_is_recorded_as_nfc():
     n = len(records())
     nfd = unicodedata.normalize("NFD", os.path.join(WORK, "がぎぐ確かめ.md"))
     assert checker(prompt(kind="確かめ", place=nfd))[0] == 0
+    assert len(records()) == n + 1, "記録が増えない"
     r = records()[-1]
-    assert len(records()) == n + 1 and r["path"] == unicodedata.normalize("NFC", r["path"]), r
+    assert r["path"] == unicodedata.normalize("NFC", r["path"]), r
 
 
 def test_b24_outside_owner_place_only_in_work_or_tmp():
@@ -307,6 +308,50 @@ def test_b25_no_work_place_line_is_treated_as_none():
     assert checker(prompt(kind="確かめ", work="なし", place=os.path.join(OWNER, "設定", "a")))[0] == 2
 
 
+def test_b25b_place_with_trailing_text_or_two_paths_stops():
+    """部下D 指摘6①：置き場の後ろに文字（補足・2つ目のパス）があると、そのまま1つのパスとして記録しない"""
+    f = os.path.join(WORK, "a.md")
+    n = len(records())
+    for bad in (f + " （確かめの結果）", f + " " + os.path.join(WORK, "b.md"), f + "\t補足"):
+        rc, err = checker(prompt(kind="確かめ", place=bad))
+        assert rc == 2 and "パス1つ" in err, (bad, rc, err)
+    assert len(records()) == n
+
+
+def test_b25c_trailing_star_is_not_a_blanket_permission():
+    """部下D 指摘6②：末尾の * を外して 02_成果物/* が全体の許可にならない。太字の ** だけは外す"""
+    n = len(records())
+    assert checker(prompt(kind="確かめ", place=os.path.join(OWNER, "02_成果物", "*")))[0] == 2
+    assert checker(prompt(kind="確かめ", place=os.path.join(WORK, "*")))[0] == 2
+    assert len(records()) == n
+    ok = os.path.join(WORK, "太字の確かめ.md")
+    assert checker("**種別：確かめ**\n" + prompt(kind=None, place=None) + "\n**結果の置き場：" + ok + "**")[0] == 0
+    assert records()[-1]["path"] == ok
+
+
+def test_b25d_top_level_folder_itself_stops():
+    """部下D 指摘6③：本人のフォルダの直下のフォルダそのもの（深さ1）は置けない。その下は置ける"""
+    for bad in (os.path.join(OWNER, "02_成果物"), os.path.join(OWNER, "確かめ結果"), os.path.join(OWNER, "結果.md")):
+        rc, err = checker(prompt(kind="確かめ", place=bad))
+        assert rc == 2 and "直下" in err, (bad, rc, err)
+    assert checker(prompt(kind="確かめ", place=os.path.join(OWNER, "02_成果物", "確かめ")))[0] == 0
+
+
+def test_b25e_git_in_place_stops():
+    """部下D 指摘6④：作業場所の .git/hooks の中を置き場にできない"""
+    for bad in (os.path.join(WORK, ".git", "hooks"), os.path.join(WORK, ".git"), os.path.join(WORK, "x.git", "a")):
+        rc, err = checker(prompt(kind="確かめ", place=bad))
+        assert rc == 2 and ".git" in err, (bad, rc, err)
+
+
+def test_b03b_two_kind_lines_stop():
+    """部下D 指摘6⑤：「種別：」の行が2つ以上なら、先の1つを使わず止める"""
+    for fn in (maker, checker):
+        pr = "種別：調べもの\n" + prompt(kind="作業", place="なし（返事だけ）")
+        rc, err = fn(pr)
+        assert rc == 2 and "2つ以上" in err, (rc, err)
+
+
 def test_b26_maker_is_not_asked_for_place():
     assert maker(prompt(place=None))[0] == 0
 
@@ -324,6 +369,20 @@ def test_b30_stop_warns_when_no_skills_line():
     for at in ("ai-bunshin:maker", "ai-bunshin:checker", "maker", "checker"):
         rc, out = stop_hook(at, "作りました。パスは /x/y.md です。")
         assert rc == 0 and "読んだスキル" in out and "systemMessage" in json.loads(out), (at, out)
+
+
+def test_b30b_stop_warns_when_skills_line_is_empty_or_none():
+    """部下D 指摘7③：「読んだスキル」の欄があっても、中身が空・なし・書いていません なら警告"""
+    for msg in ("読んだスキルは書いていません", "- 読んだスキル：なし", "読んだスキル：", "## 読んだスキル\n\n## 次", "**読んだスキル**：無し",
+                "- 読んだスキル：書いていません", "読んだスキル：（書いていません）"):
+        rc, out = stop_hook("ai-bunshin:maker", msg)
+        assert rc == 0 and "systemMessage" in out, (msg, out)
+
+
+def test_b31b_stop_silent_when_skills_listed_in_various_forms():
+    for msg in ("- 読んだスキル：開発、画面テスト", "## 読んだスキル\n- 開発\n- 記事", "**読んだスキル**：work-dev", "| 読んだスキル | 開発 |",
+                "読んだスキル：文書（なしではない）"):
+        assert stop_hook("ai-bunshin:checker", msg)[1].strip() == "", msg
 
 
 def test_b31_stop_silent_when_present_or_stopped_or_other_agent():

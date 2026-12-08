@@ -84,12 +84,24 @@ def find_root(payload=None):
 
 # ---- 指示書の読み取り ----
 
+def _field_re(name):
+    return re.compile(r"^([ \t>*#\-・]*\**)[ \t]*" + re.escape(name) + r"[ \t]*\**[ \t]*[:：][ \t]*(.*?)[ \t]*$", re.M)
+
+
 def field(prompt, name):
-    """指示書の「名前：値」の行（先頭の飾り - * > # ・ と ** は許す）。最初の1つの値。無ければ None。"""
-    m = re.search(r"^[ \t>*#\-・]*\**[ \t]*" + re.escape(name) + r"[ \t]*\**[ \t]*[:：][ \t]*(.*?)[ \t]*$", prompt, re.M)
+    """指示書の「名前：値」の行（先頭の飾り - * > # ・ と ** は許す）。最初の1つの値。無ければ None。
+    値の末尾の ** は、行が ** で始まる（太字）ときだけ外す（パスの末尾の * は残す。02_成果物/* を全体の許可にしない）。"""
+    m = _field_re(name).search(prompt)
     if not m:
         return None
-    return m.group(1).strip().strip("*").strip().strip("`").strip()
+    v = m.group(2).strip()
+    if "**" in m.group(1) and v.endswith("**"):
+        v = v[:-2].rstrip()
+    return v.strip("`").strip()
+
+
+def field_count(prompt, name):
+    return len(_field_re(name).findall(prompt))
 
 
 def strip_paren(s):
@@ -236,6 +248,8 @@ def check_place(value, root, works):
     if v.startswith("なし"):
         return None, "「結果の置き場」は「なし（返事だけ）」の形で書いてください"
     v = v.strip("`").strip()
+    if re.search(r"\s", v):
+        return None, "「結果の置き場」はパス1つだけにしてください（パスのあとに文字・別のパスがあります。補足は別の行に）"
     if not v or re.search(r"[\x00-\x1f*?]", v):
         return None, "「結果の置き場」にパスが読めません（絶対パス1つで書いてください）"
     if v.startswith("~") or v.startswith("$"):
@@ -245,6 +259,11 @@ def check_place(value, root, works):
     if ".." in v.replace("\\", "/").split("/"):
         return None, "「結果の置き場」に .. は使えません"
     place = real(v)
+    if ".git" in v.replace("\\", "/").split("/") or any(c == ".git" or c.endswith(".git") for c in place.split("/")):
+        return None, "「結果の置き場」に .git を含むパスは置けません"
+    rr0 = real(root)
+    if place != rr0 and os.path.dirname(place) == rr0:
+        return None, "「結果の置き場」が本人のフォルダの直下のフォルダ（かファイル）そのものです。その下のフォルダかファイルを指定してください"
     for f in protected_places(root):
         if is_under(place, f) or is_under(f, place):
             return None, "「結果の置き場」が置けない場所（00_タスク管理/data/・設定・.claude・scripts・.git・プラグインなど、またはその親）です"
@@ -279,6 +298,8 @@ def judge_call(payload):
     root = find_root(payload)
     if root is None:
         return None, None  # 本人のフォルダの外（タスクの欄を照らせない）
+    if field_count(prompt, "種別") >= 2:
+        return "指示書の「種別」の行が2つ以上あります。1つにしてください", None
     kind = parse_kind(field(prompt, "種別"))
     if kind is None:
         return "指示書に「種別：作業（または 確かめ・見積もり・会議・振り返り・調べもの）」の行がありません", None
@@ -331,6 +352,29 @@ def pre(payload):
 
 # ---- SubagentStop（⑤） ----
 
+EMPTY_SKILLS = re.compile(r"^(?:は)?[\s、。.\-ー―—:：]*(?:なし|無し|ない|無|空|未記入|不明|書いていません|書いてありません|記載(?:は)?(?:ありません|なし)|ありません)?[\s。.]*$"
+                          r"|書いていません|書いてありません|記載(?:は)?(?:ありません|なし)")
+
+
+def _skills_line_empty(msg):
+    """「読んだスキル」の欄の中身が空・「なし」・「書いていません」か。ラベルと同じ行、空なら次の空でない行（見出し・表の区切りは飛ばす）を見る。"""
+    i = msg.index("読んだスキル")
+    rest = msg[i + len("読んだスキル"):]
+    first, _, tail = rest.partition("\n")
+    body = re.sub(r"[*`|]", "", first).strip()
+    body = re.sub(r"^[:：\s]+", "", body)
+    if not body:
+        for ln in tail.splitlines():
+            t = re.sub(r"[*`|]", "", ln).strip()
+            if not t:
+                continue
+            if t.startswith("#") or set(t) <= set("-: "):
+                break
+            body = re.sub(r"^[-・\s]+", "", t)
+            break
+    return bool(EMPTY_SKILLS.search(body))
+
+
 def stop(payload):
     at = payload.get("agent_type")
     if not isinstance(at, str) or TARGET_SUBAGENTS.get(at) is None:
@@ -338,7 +382,8 @@ def stop(payload):
     msg = payload.get("last_assistant_message")
     msg = msg if isinstance(msg, str) else ""
     if "読んだスキル" in msg:
-        return 0
+        if not _skills_line_empty(msg):
+            return 0
     head = re.sub(r"^[\s#*>\-・`_]+", "", msg)
     if head.startswith("止まった"):
         return 0
