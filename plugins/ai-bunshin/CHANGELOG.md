@@ -1,5 +1,38 @@
 # CHANGELOG（ai-bunshin）
 
+## 1.0.0-beta.15 — 2026-12-09（部下を作る人・確かめる人の2人にし、業務はスキルで足す）
+
+**更新のあと**：
+- 会話・自動実行の部下の呼び方が、**maker（作る人）・checker（確かめる人）＋読むスキル**になる。指示書の頭の6行（タスク・種別・type・読むスキル・作業場所・結果の置き場）が無いと、部下を呼ぶ前の hook（`skill_guard.py`）が止める。開いている会話は、開き直すまで前のまま
+- 今の7人の定義（buka-a・buka-b・dev-a・dev-b・design・analyst・trainer）は残してある。戻すときは前の版（beta.14）へ
+- tasks.json の `assignee`・`reviewer` は今の値のままでよい（スクリプトが maker・checker に読み替える）
+- **本人のフォルダの `.gitignore` に `00_タスク管理/data/checker_paths.jsonl` を1行足す**（本人の作業。AI は足さない）
+
+- **足したこと**：
+  - 部下の定義 `agents/maker.md`・`agents/checker.md`
+  - 共通のスキル `skills/base-*` の4つ（`base-common`・`base-maker`・`base-checker`・`base-meeting`）と、業務のスキル `skills/work-*` の8つ（`work-article`・`work-data`・`work-design`・`work-dev`・`work-doc`・`work-proofread`・`work-training`・`work-ui-test`）。部下は指示書の「読むスキル」に書かれたものを起動時に読む
+  - `scripts/hooks/skill_guard.py`：Agent を呼ぶ直前（PreToolUse）に、指示書の頭の6行を見て、無ければ止める
+  - `ng_guard.py` の checker の分岐：書いてよいのは、指示書の「結果の置き場」と一時の場所（`/tmp/**`・`$TMPDIR/**`）だけ。git は読むだけ。変数で行き先を読めない書き込みは止める
+  - `00_タスク管理/data/checker_paths.jsonl`：checker に許した置き場の記録（控えに入れない）
+  - tasks.json の `skills` 欄（そのタスクで部下が読む業務のスキル）
+- **書き換えたもの**：
+  - `rules/commander.md`・`rules/details/`（`tasks-json`・`models`・`kaizen`・`team-growth`・`retro-try`・`writing-style`）
+  - `skills/`（`daily-plan`・`daily-do`・`daily-review`・`sprint`・`dev`・`intake`・`setup`）
+  - `templates/`
+  - `scripts/update_dashboard.py`（assignee・reviewer の読み替え、警告、チームの数え方、やめる候補）
+- **わざと変えた点**：
+  - 「部下の追加の提案」→「**業務のスキルを足す提案**」にした（設計 D19）
+  - Try の出口に `agents/` を使わない（rules・skills だけ。設計 D11）
+  - 振り分けの警告「type に合う部下か」を外した（部下が maker・checker の2人になったため）
+  - 確かめる人の見る点に、**読みやすさ・誤字脱字・表記ゆれ**を足した（業務が何でも、全部の確かめで見る）
+  - **返却の hook（SubagentStop）は入れない**：試しで部下の返事が指揮官に届かなかったため
+- **きっかけ**：12/8 坂田さん「役割として分ける必要あるのか」「文書・営業・業務改善…のスキルって感じ？」。部下を業務ごとに増やすより、作る人・確かめる人の2人にして業務はスキルで足す形にした。読み忘れは仕組みで防ぐ（坂田さん「指定が抜けた時のミスが起きないかな？」→ 指示書の頭の6行を hook で必須にした）
+- **確かめ**：
+  - 設計は部下D が6回確かめた（1〜5回目は条件付き合格のたびに直し、6回目で高0件）。実装は部下D が A・B・C の3回確かめ、直しの再確認で合格。試し（7章の0）も部下D が確かめた
+  - 試し：過去の仕事の再生10件で、hook が誤って止めた件は0。実物の `claude -p` では①②③⑤は○、④（部下の返事の警告が指揮官に届くか）は×で、その hook（SubagentStop）は外した。読んだスキルの確かめは checker の突き合わせだけにした
+  - テスト：`tests/` の33本を1本ずつ流して失敗0
+  - 本文に決定の番号（K01・R03・S10 のような印）と「移した行」の節を出さない（`tests/test_display_skills.py` の t4）
+
 ## 1.0.0-beta.14 — 2026-12-07（タスクの番号をスクリプトが出す：重なりを生まれなくする）
 
 **更新のあと**：何もしなければ今までどおり。開いている会話は、開き直すまで前のまま。**新しいタスクの番号は、これから `update_dashboard.py --next-id` で出す**（会話・自動実行とも）
