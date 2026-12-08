@@ -430,12 +430,68 @@ KIND_ICON = {"判断": "🔴", "申請": "📝", "設定": "🔧", "確認": "�
 
 # 振り分け：仕事の種類（type）ごとの、作る人（assignee）と確かめる人（reviewer）の組み合わせ
 MEMBER_LABEL = {"buka-a": "部下A", "buka-b": "部下B", "dev-a": "部下C", "dev-b": "部下D", "design": "部下E",
-                "analyst": "部下F", "trainer": "部下G"}
+                "analyst": "部下F", "trainer": "部下G", "maker": "作る人", "checker": "確かめる人"}
+# T460（設計 v9 の 6-1）：今の7つの値は、しばらく tasks.json にそのまま残す。作る人（maker）・確かめる人（checker）として読み替える
+ROLE_OF = {"buka-a": "maker", "buka-b": "checker", "dev-a": "maker", "dev-b": "checker", "design": "maker",
+           "analyst": "maker", "trainer": "maker", "maker": "maker", "checker": "checker"}
+LEGACY_MEMBERS = ("buka-a", "buka-b", "dev-a", "dev-b", "design", "analyst", "trainer")   # 今の7人の定義（全部移すまで残す）
+NEW_MEMBERS = ("maker", "checker")
+# 読むスキルの既定（設計 v9 の4章の表）。tasks.json の skills の欄が type の既定を含むかを見る
+TYPE_SKILLS = {"資料": ["文書"], "開発": ["開発"], "分析": ["データ集計"], "研修": ["研修"],
+               "調査・分析・設計": ["開発", "文書"]}
+ARTICLE_SKILLS = ["記事", "校閲"]      # 記事（type が資料で、題か category に「テックブログ」を含むもの）の既定。文書は type の既定で入る
+DESIGN_SKILLS = ["デザイン"]            # design: true の既定
+CHECK_SKILL = "確かめ"                  # 確かめだけの仕事（skills の欄にこれを入れる）
+ARTICLE_WORD = "テックブログ"
 
 
 def role_name(member):
     """本人に見せる出力用：dev-a などの記号を部下C などの役割名にする（本人の名前など、表に無いものはそのまま。tasks.json の値は変えない）。"""
     return MEMBER_LABEL.get(member, member) if member else ""
+
+
+def task_skills(t):
+    """タスクの skills の欄（読むスキル）を、言葉をそろえた集合で返す。欄が無い・空・読めない形のときは None（古いタスクとして、type の既定で見る）。
+    〔S:開発〕・ai-bunshin:work-開発 のような書き方も「開発」にそろえる。"""
+    raw = t.get("skills")
+    if isinstance(raw, str):
+        raw = re.split(r"[、,・/／\s]+", raw)
+    if not isinstance(raw, (list, tuple)):
+        return None
+    out = set()
+    for x in raw:
+        if not isinstance(x, str):
+            continue
+        x = x.strip().replace("〔", "").replace("〕", "")
+        for pre in ("ai-bunshin:", "work-", "base-", "S:"):
+            if x.startswith(pre):
+                x = x[len(pre):]
+        if x:
+            out.add(x)
+    return out or None
+
+
+def is_article_task(t):
+    """記事の仕事：type が資料で、題か category に「テックブログ」を含むもの（note と「記事」の言葉では見分けない）。"""
+    return t.get("type") == "資料" and ARTICLE_WORD in f"{t.get('title') or ''}{t.get('category') or ''}"
+
+
+def default_skills(t):
+    """そのタスクの読むスキルの既定（type・記事・design: true の和）。"""
+    out = set(TYPE_SKILLS.get(t.get("type"), []))
+    if is_article_task(t):
+        out |= set(ARTICLE_SKILLS)
+    if t.get("design"):
+        out |= set(DESIGN_SKILLS)
+    return out
+
+
+def counted_team():
+    """チームの人数に数える人。今の名前（7人の定義）と、新しい名前（maker・checker）を同じ人として二重に数えない：
+    今の名前のうち使うものが maker（か checker）に読み替わるなら、maker（か checker）は数えない。使わない（team.off）ものは数えない。"""
+    legacy = [m for m in LEGACY_MEMBERS if m not in TEAM_OFF]
+    active_roles = {ROLE_OF[m] for m in legacy}
+    return legacy + [r for r in NEW_MEMBERS if r not in TEAM_OFF and r not in active_roles]
 
 
 # 本人に見せる出力に添える短い言い換え（skills/status/SKILL.md の「ことばの説明」と同じ言い方）
@@ -459,12 +515,14 @@ def note_headers(ws, row, ncols):
             cell.comment = Comment(note, "AI")
 TEAM_OFF = set((_cfg.get("team") or {}).get("off", []))
 TEAM_MAX = int((_cfg.get("team") or {}).get("max", 7))
+# 種類ごとの、作る人・確かめる人の値の一覧（今の名前＋ maker・checker）。今は「どの種類があるか」を見るのに使う
+# （「type に合う部下か」の警告は外した。いまの警告は assignment_warnings を見る）
 ASSIGNMENT = {
-    "資料": ({"buka-a", "指揮官", "design"}, {"buka-b"}),
-    "調査・分析・設計": ({"指揮官"}, {"buka-b", "dev-b"}),
-    "開発": ({"dev-a", "指揮官", "design"}, {"dev-b"}),
-    "分析": ({"analyst", "指揮官"}, {"buka-b"}),
-    "研修": ({"trainer", "buka-a", "指揮官", "design"}, {"buka-b"}),
+    "資料": ({"buka-a", "maker", "指揮官", "design"}, {"buka-b", "checker"}),
+    "調査・分析・設計": ({"指揮官"}, {"buka-b", "dev-b", "checker"}),
+    "開発": ({"dev-a", "maker", "指揮官", "design"}, {"dev-b", "checker"}),
+    "分析": ({"analyst", "maker", "指揮官"}, {"buka-b", "checker"}),
+    "研修": ({"trainer", "maker", "buka-a", "指揮官", "design"}, {"buka-b", "checker"}),
 }
 
 FLAG_DONE = "✅ 完了"
@@ -1354,7 +1412,7 @@ def build_task_list(wb, ctx):
     ws = wb.create_sheet("タスク一覧")
     headers = ["優先順位", "ID", "タイトル", "部署", "種類", "デザイン", "作る人", "確かめる人", "ステータス", "状態", "pt", "進捗%",
                "開始日", "納期", "完了予定日", "完了日", "スプリント", "PDCA", "メモ"]
-    set_widths(ws, [9, 7, 40, 12, 12, 8, 10, 10, 10, 13, 5, 7, 11, 11, 11, 11, 10, 8, 40])
+    set_widths(ws, [9, 7, 40, 12, 12, 16, 10, 10, 10, 13, 5, 7, 11, 11, 11, 11, 10, 8, 40])
     for c, h in enumerate(headers, start=1):
         ws.cell(row=1, column=c, value=h)
     style_header(ws, 1, len(headers))
@@ -1365,7 +1423,7 @@ def build_task_list(wb, ctx):
     for i, t in enumerate(tasks, start=2):
         due = t.get("due")
         vals = [t.get("_rank") or "", t["id"], t["title"], t.get("department"), t.get("type", ""),
-                "部下E" if t.get("design") else "",
+                "作る人＋デザイン" if t.get("design") else "",
                 role_name(t.get("assignee")), role_name(t.get("reviewer")),
                 t["status"],
                 t["_flag"], t.get("points"), t.get("progress") or (100 if t["status"] == "完了" else 0),
@@ -1511,25 +1569,36 @@ def build_board_md(ctx):
 
 
 def assignment_warnings(tasks):
-    """種類と、作る人・確かめる人の組み合わせが「振り分け」の表に合わない未完了タスク。"""
+    """振り分けの警告（未完了のタスク。設計 v9 の6-1）。
+    ・使わない部下（team.off）が作る人・確かめる人になっている・種類（type）が未設定・作る人が未設定
+    ・作る人が確かめる人（checker）なのに、skills の欄に「確かめ」が無い
+    ・確かめる人が作る人と同じ
+    ・skills の欄が type の既定（記事・design: true を含む）を1つも含まない
+    skills の欄が無い古いタスクは type の既定で見るので、後ろの3つは警告しない（確かめる人が作る人と同じ、だけは欄に関係なく見る）。"""
     out = []
     for t in tasks:
         if t["status"] == "完了" or t.get("assignee") == OWNER:
             continue
         typ = t.get("type")
-        for who in (t.get("assignee"), t.get("reviewer")):
+        asg, rev = t.get("assignee"), t.get("reviewer")
+        for who in (asg, rev):
             if who in TEAM_OFF:
                 out.append(f"{t['id']}：{role_name(who)} は本人設定で使わない（team.off）")
         if not typ:
             out.append(f"{t['id']}：種類（type）が未設定")
             continue
-        makers, reviewers = ASSIGNMENT.get(typ, (None, None))
-        if makers is None:
+        if typ in ASSIGNMENT and not asg:
+            out.append(f"{t['id']}：{typ} なのに作る人が （未設定）")
+        if rev and rev == asg:
+            out.append(f"{t['id']}：確かめる人が作る人と同じ（{role_name(rev)}）")
+        skills = task_skills(t)
+        if skills is None:
             continue
-        if t.get("assignee") not in makers:
-            out.append(f"{t['id']}：{typ} なのに作る人が {role_name(t.get('assignee')) or '（未設定）'}")
-        if t.get("reviewer") and t["reviewer"] not in reviewers:
-            out.append(f"{t['id']}：{typ} なのに確かめる人が {role_name(t['reviewer'])}")
+        if ROLE_OF.get(asg) == "checker" and CHECK_SKILL not in skills:
+            out.append(f"{t['id']}：作る人が {role_name(asg)} なのに、読むスキルの欄に「{CHECK_SKILL}」が無い")
+        defaults = default_skills(t)
+        if defaults and not (skills & defaults):
+            out.append(f"{t['id']}：読むスキルの欄（{'・'.join(sorted(skills))}）が {typ} の既定（{'・'.join(sorted(defaults))}）を1つも含まない")
     return out
 
 
@@ -2425,7 +2494,7 @@ def team_summary(ctx, today):
         d = parse_date(t.get("done_date")) or parse_date(t.get("start"))
         return d is not None and since <= d <= today
 
-    members = [m for m in MEMBER_LABEL if m not in TEAM_OFF]
+    members = counted_team()   # 今の名前と maker・checker を二重に数えない（counted_team）
     joined = (_cfg.get("team") or {}).get("joined", {})
     starts = [parse_date(ds["date"]) for ds in ctx["data"].get("daily_sprints", [])] + \
              [parse_date(t.get("start")) for t in tasks if t.get("start")]
@@ -2437,21 +2506,34 @@ def team_summary(ctx, today):
     lines = ["## チームのまとめ（金曜）", f"- 使う部下の数／上限：{len(members) + len(local_agents)}／{TEAM_MAX}"
              f"（共通 {len(members)}、本人用 {len(local_agents)}{'：' + '・'.join(local_agents) if local_agents else ''}"
              f"{'、使わない：' + '・'.join(MEMBER_LABEL.get(m, m) for m in sorted(TEAM_OFF)) if TEAM_OFF else ''}）"]
+    def mine(m, t):
+        """そのタスクがその人の仕事か。数える maker・checker は、今の名前で書かれた仕事（buka-a など）も自分の仕事に数える。"""
+        who = (t.get("assignee"), t.get("reviewer"))
+        return m in who or (m in NEW_MEMBERS and any(ROLE_OF.get(w) == m for w in who))
+
     for m in members + local_agents:
-        n7 = sum(1 for t in tasks if m in (t.get("assignee"), t.get("reviewer")) and touched(t, last7))
-        n14 = sum(1 for t in tasks if m in (t.get("assignee"), t.get("reviewer")) and touched(t, last14))
+        n7 = sum(1 for t in tasks if mine(m, t) and touched(t, last7))
+        n14 = sum(1 for t in tasks if mine(m, t) and touched(t, last14))
         since = parse_date(joined.get(m)) or first_day
         days = (today - since).days
-        flag = ("　← 2週間 呼ばれていない（やめる候補）" if n14 == 0 and days >= 14
+        # maker・checker は共通の土台の定義（いつも使う）なので、やめる候補には出さない（T460）
+        flag = ("　← 2週間 呼ばれていない（やめる候補）" if n14 == 0 and days >= 14 and m not in NEW_MEMBERS
                 else (f"（参加から{days}日。1週間のお試し中）" if m in joined and days < 7 else ""))
         lines.append(f"- {role_name(m)}（{m}）：直近7日 {n7} 件／14日 {n14} 件{flag}")
+    for m in NEW_MEMBERS:   # 今の名前の部下と同じ人として数えていない maker・checker が、タスクに書かれていたら1行だけ見せる（数には入れない）
+        if m in members or m in TEAM_OFF:
+            continue
+        lit = [t for t in tasks if m in (t.get("assignee"), t.get("reviewer"))]
+        n7, n14 = sum(1 for t in lit if touched(t, last7)), sum(1 for t in lit if touched(t, last14))
+        if n14:
+            lines.append(f"- {role_name(m)}（{m}）：直近7日 {n7} 件／14日 {n14} 件（今の名前の部下と同じ人。人数には入れない）")
     roles = {}
     for t in tasks:
         note = t.get("note") or ""
         if "役：" in note and touched(t, last7):
             name = note.split("役：", 1)[1].split()[0].split("／")[0].strip("（）()")
             roles.setdefault(name, []).append(t["id"])
-    lines.append("- 役を渡した仕事（直近7日）：" + ("、".join(f"{k}：{'・'.join(v)}" + ("（2回以上＝部下を足す候補）" if len(v) >= 2 else "")
+    lines.append("- 役を渡した仕事（直近7日）：" + ("、".join(f"{k}：{'・'.join(v)}" + ("（2回以上＝業務のスキルを足す候補）" if len(v) >= 2 else "")
                                                      for k, v in roles.items()) or "なし"))
     log = "\n".join(p.read_text(encoding="utf-8") for p in SPRINT_DIR.glob("*/do_log.md"))
     lines.append(f"- Opus に上げた記録（do_log 全体の「Opus に上げた理由」の行数）：{log.count('Opus に上げた理由')}")
