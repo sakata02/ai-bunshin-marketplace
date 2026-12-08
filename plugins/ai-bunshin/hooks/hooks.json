@@ -49,17 +49,6 @@
           }
         ]
       }
-    ],
-    "SubagentStop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/run_py.sh\" \"${CLAUDE_PLUGIN_ROOT}/scripts/skill_guard.py\"",
-            "timeout": 10
-          }
-        ]
-      }
     ]
   }
 }

@@ -1,4 +1,4 @@
-"""部下（maker・checker）を呼ぶ前と返ってきたときの hook（scripts/skill_guard.py）のテスト。T460 設計 v9 の4章③⑤・5章・10章の破られ方。
+"""部下（maker・checker）を呼ぶ前の hook（scripts/skill_guard.py）のテスト。T460 設計 v9 の4章③・5章・10章の破られ方。
 pytest でも、このファイルを直接（python3 tests/test_skill_guard.py）でも動く。失敗があれば終了コード1。
 
 10章の破られ方との対応は、テスト名の先頭の番号（b01〜）と、docstring の「10章：」に書く。
@@ -52,7 +52,7 @@ os.makedirs(WORK, exist_ok=True)
 
 
 def prompt(kind="作業", tid="T101", skills="開発", place=None, work=None, extra=""):
-    lines = [f"{tid} の依頼", f"種別：{kind}" if kind is not None else "", f"type：開発", f"読むスキル：{skills}" if skills is not None else ""]
+    lines = [f"{tid} の依頼", f"タスク：{tid}", f"種別：{kind}" if kind is not None else "", f"type：開発", f"読むスキル：{skills}" if skills is not None else ""]
     lines.append(f"作業場所：{work if work is not None else WORK}")
     if place is not None:
         lines.append(f"結果の置き場：{place}")
@@ -194,14 +194,23 @@ def test_b13_task_not_found_or_no_number_stops():
     rc, err = maker(prompt(tid="T999"))
     assert rc == 2 and "T999" in err
     rc, err = maker("種別：作業\n読むスキル：開発")
-    assert rc == 2 and "T 番号" in err
+    assert rc == 2 and "タスク：T0XX" in err and "頭の行" in err, err
+    # 本文（頭の行の外）に T 番号があっても、頭の行に「タスク：」が無ければ使わない
+    rc, err = maker("種別：作業\n読むスキル：開発\n\n## 前提\nT101 の続き\nタスク：T101")
+    assert rc == 2 and "タスク：T0XX" in err, err
 
 
-def test_b13b_task_line_wins_over_first_number():
-    """「タスク：T番号」の行があればそれを使う（前提に別の T 番号が先に出ても取り違えない）"""
-    pr = "前提：T104 の集計が済んでいる\nタスク：T101\n" + prompt(tid="T101", skills="開発").split("\n", 1)[1]
-    assert maker(pr)[0] == 0
-    assert maker(pr.replace("読むスキル：開発", "読むスキル：データ集計"))[0] == 2
+def test_b13b_only_head_lines_are_read():
+    """試しの指摘2・3：頭の行（最初の空行か ## の行まで）だけを読む。差し戻しの指摘を貼っても、引用の中の種別・タスクを読まない"""
+    pasted = "\n\n## 部下D の指摘（貼り付け）\n> 種別：作業\n> タスク：T104\n> 読むスキル：データ集計\n\n種別：確かめ\nタスク：T104\n"
+    assert maker(prompt(tid="T101", skills="開発") + pasted)[0] == 0  # T101 の欄で照らす・種別は2つと数えない
+    assert maker(prompt(tid="T101", skills="データ集計") + pasted)[0] == 2  # 本文の読むスキルは使わない
+    # 先頭の空行は飛ばす。## で始まる行の前までが頭
+    assert maker("\n\n" + prompt(tid="T101", skills="開発"))[0] == 0
+    pr = prompt(tid="T101", skills="開発").replace("種別：作業\n", "## 前提\n種別：作業\n")  # 種別が見出しのあと（本文）にある
+    assert maker(pr)[0] == 2
+    # 先の T 番号（前提）が頭の行にあっても、「タスク：」の行の番号を使う
+    assert maker("前提：T104 の集計が済んでいる\n" + prompt(tid="T101", skills="開発"))[0] == 0
 
 
 def test_b14_outside_owner_folder_passes():
@@ -303,7 +312,7 @@ def test_b24_outside_owner_place_only_in_work_or_tmp():
 
 def test_b25_no_work_place_line_is_treated_as_none():
     """作業場所の行が無い・なし のとき、作業場所そのものの縛りだけ働かない（ほかの縛りは同じ）"""
-    pr = "T101\n種別：確かめ\n読むスキル：開発\n結果の置き場：" + os.path.join(WORK, "a.md")
+    pr = "T101\nタスク：T101\n種別：確かめ\n読むスキル：開発\n結果の置き場：" + os.path.join(WORK, "a.md")
     assert checker(pr)[0] == 0
     assert checker(prompt(kind="確かめ", work="なし", place=os.path.join(OWNER, "設定", "a")))[0] == 2
 
@@ -323,6 +332,8 @@ def test_b25c_trailing_star_is_not_a_blanket_permission():
     n = len(records())
     assert checker(prompt(kind="確かめ", place=os.path.join(OWNER, "02_成果物", "*")))[0] == 2
     assert checker(prompt(kind="確かめ", place=os.path.join(WORK, "*")))[0] == 2
+    assert checker(prompt(kind="確かめ", place=os.path.join(WORK, "a", "*", "b.md")))[0] == 2  # 深い所の *
+    assert checker(prompt(kind="確かめ", place=os.path.join(WORK, "a", "?", "b.md")))[0] == 2
     assert len(records()) == n
     ok = os.path.join(WORK, "太字の確かめ.md")
     assert checker("**種別：確かめ**\n" + prompt(kind=None, place=None) + "\n**結果の置き場：" + ok + "**")[0] == 0
@@ -363,35 +374,19 @@ def test_b27_hook_failure_does_not_block():
     assert p.returncode != 2
 
 
-# ---- ⑤ SubagentStop ----
-def test_b30_stop_warns_when_no_skills_line():
-    """10章：返却の hook（警告だけ）。maker・checker の最後の返事に「読んだスキル」が無ければ警告"""
+# ---- ⑤ SubagentStop は見ない（警告が指揮官に届かなかったため外した） ----
+def test_b30_subagent_stop_is_ignored():
+    """SubagentStop が入ってきても何も出さない・止めない"""
     for at in ("ai-bunshin:maker", "ai-bunshin:checker", "maker", "checker"):
-        rc, out = stop_hook(at, "作りました。パスは /x/y.md です。")
-        assert rc == 0 and "読んだスキル" in out and "systemMessage" in json.loads(out), (at, out)
+        rc, out = stop_hook(at, "作りました。読んだスキルは書いていません。")
+        assert rc == 0 and out.strip() == "", (at, out)
 
 
-def test_b30b_stop_warns_when_skills_line_is_empty_or_none():
-    """部下D 指摘7③：「読んだスキル」の欄があっても、中身が空・なし・書いていません なら警告"""
-    for msg in ("読んだスキルは書いていません", "- 読んだスキル：なし", "読んだスキル：", "## 読んだスキル\n\n## 次", "**読んだスキル**：無し",
-                "- 読んだスキル：書いていません", "読んだスキル：（書いていません）"):
-        rc, out = stop_hook("ai-bunshin:maker", msg)
-        assert rc == 0 and "systemMessage" in out, (msg, out)
-
-
-def test_b31b_stop_silent_when_skills_listed_in_various_forms():
-    for msg in ("- 読んだスキル：開発、画面テスト", "## 読んだスキル\n- 開発\n- 記事", "**読んだスキル**：work-dev", "| 読んだスキル | 開発 |",
-                "読んだスキル：文書（なしではない）"):
-        assert stop_hook("ai-bunshin:checker", msg)[1].strip() == "", msg
-
-
-def test_b31_stop_silent_when_present_or_stopped_or_other_agent():
-    assert stop_hook("ai-bunshin:maker", "## 作ったもの\n- 読んだスキル：開発")[1].strip() == ""
-    assert stop_hook("ai-bunshin:checker", "止まった：読むスキルが空でした")[1].strip() == ""
-    assert stop_hook("ai-bunshin:checker", "## 止まった\n理由")[1].strip() == ""  # 見出しの飾りがあっても
-    assert stop_hook("ai-bunshin:buka-a", "読んだスキルなし")[1].strip() == ""
-    assert stop_hook("Explore", "報告")[1].strip() == ""
-    assert stop_hook(None, "報告")[1].strip() == ""
+def test_b31_hooks_json_has_no_subagent_stop():
+    hooks = json.load(open(os.path.join(HERE, "..", "hooks", "hooks.json"), encoding="utf-8"))["hooks"]
+    assert "SubagentStop" not in hooks
+    agent = [g for g in hooks["PreToolUse"] if g.get("matcher") == "Agent"]
+    assert len(agent) == 1 and "skill_guard.py" in agent[0]["hooks"][0]["command"]
 
 
 TESTS = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

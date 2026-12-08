@@ -966,7 +966,10 @@ def ck_owner(name, ng_allow=None, records=None):
 def ck_run(own, tool, inp, at, extra_env=None, cwd=None):
     pl={"tool_name":tool,"tool_input":inp,"cwd":cwd or own}
     if at is not None: pl["agent_type"]=at
-    p=subprocess.run(["python3",G],input=json.dumps(pl),capture_output=True,text=True,cwd=own,env={**os.environ,"CLAUDE_PROJECT_DIR":own,"TMPDIR":CK_TMPD,**(extra_env or {})})
+    env={**os.environ,"CLAUDE_PROJECT_DIR":own,"TMPDIR":CK_TMPD,**(extra_env or {})}
+    for k_,v_ in list(env.items()):
+        if v_ is None: del env[k_]  # extra_env の値が None なら、その環境変数を外す
+    p=subprocess.run(["python3",G],input=json.dumps(pl),capture_output=True,text=True,cwd=own,env=env)
     return "STOP" if "deny" in p.stdout else "pass"
 _now=_time.time()
 def _recs(own):
@@ -1097,6 +1100,57 @@ for at in CK_NAMES:
     # 5：読み切れない長いコマンド（M4）・NUL・Edit/Write の NFC（M7）
     ck_case("読み切れない長いコマンド（書き込みの語あり）","Bash",{"command":"echo "+"a "*3200+"> "+OT("long.txt")},at,"STOP")
     ck_case("NUL を含むコマンド","Bash",{"command":"echo a\x00b > "+OK("nul.txt")},at,"STOP")
+# ---- T460 実装B の最後の直し（部下D の再確認 1〜5）----
+GT="/tmp/ngck_clone"
+for at in CK_NAMES:
+    for nm,cmd,want in [
+        # 1：/tmp の中でも止める git（付け替え・差し込み）
+        ("git -C /tmp --work-tree=外","git -C "+GT+" --work-tree="+CX("other","")+" checkout x","STOP"),
+        ("git --work-tree=外 の status","git -C "+GT+" --work-tree="+CX("other","")+" status","STOP"),
+        ("git --git-dir=","git --git-dir="+GT+"/.git status","STOP"),
+        ("git --git-dir 空白区切り","git --git-dir "+GT+"/.git log","STOP"),
+        ("git -c core.fsmonitor","git -C "+GT+" -c core.fsmonitor=/bin/x status","STOP"),
+        ("git -c diff.external","git -C "+GT+" -c diff.external=/bin/x diff","STOP"),
+        ("git -ccore.pager=","git -C "+GT+" -ccore.pager=x log","STOP"),
+        ("git --exec-path","git --exec-path=/tmp/x status","STOP"),
+        ("git clone --separate-git-dir","git clone --separate-git-dir="+CX("other","g")+" https://example.invalid/y.git /tmp/ngck_clone2","STOP"),
+        ("git clone -c","git clone -c core.fsmonitor=x https://example.invalid/y.git /tmp/ngck_clone2","STOP"),
+        ("GIT_DIR= の前置き","GIT_DIR="+GT+"/.git git status","STOP"),
+        ("GIT_WORK_TREE= の前置き","GIT_WORK_TREE="+CX("other","")+" git -C "+GT+" checkout x","STOP"),
+        ("export GIT_DIR=","export GIT_DIR=/tmp/x; git status","STOP"),
+        ("env GIT_DIR=","env GIT_DIR=/tmp/x git log","STOP"),
+        ("git log -c は読むだけ（-c の別の意味）","git log -c","pass"),
+        ("git -C /tmp の通常の書き換えは今どおり通る","git -C "+GT+" checkout abc","pass"),
+        # 2：読むだけの git
+        ("git describe","git describe --tags","pass"),("git rev-list","git rev-list --count HEAD","pass"),("git ls-tree","git ls-tree -r HEAD","pass"),
+        ("git merge-base","git merge-base main HEAD","pass"),("git show-ref","git show-ref --heads","pass"),("git for-each-ref","git for-each-ref --format=%(refname)","pass"),
+        ("git shortlog","git shortlog -sn","pass"),("git stash list","git stash list","pass"),("git tag -l","git tag -l 'v*'","pass"),("git tag --list","git tag --list","pass"),
+        ("git remote -v","git remote -v","pass"),("git config --get","git config --get user.name","pass"),("git config --list","git config --list","pass"),
+        ("git diff --no-index（--output なし）","git diff --no-index a b","pass"),
+        ("git diff --no-index --output","git diff --no-index --output="+OT("d")+" a b","STOP"),
+        ("git stash（list 以外）","git stash drop","STOP"),("git stash pop","git stash pop","STOP"),("git tag 新しい名前","git tag v1","STOP"),("git tag -d","git tag -d v1","STOP"),
+        ("git remote add","git remote add x https://example.invalid/y.git","STOP"),("git config 書き込み","git config user.name x","STOP"),("git config --unset","git config --unset x","STOP"),
+        ("git config --get と --add","git config --get x --add y","STOP"),("git grep -O","git grep -Ocmd foo","STOP"),
+        # 3：$TMPDIR の置き換えは $TMPDIR・${TMPDIR} だけ
+        ("$TMPDIR_foo は置き換えない","echo a > $TMPDIR_foo/x","STOP"),
+        ("TMPDIR= を書き換えてから $TMPDIR","TMPDIR="+OT("")+"; echo a > $TMPDIR/f","STOP"),
+        ("export TMPDIR=","export TMPDIR="+OT("")+" && echo a > $TMPDIR/f","STOP"),
+        ("env TMPDIR=","env TMPDIR="+OT("")+" sh -c 'echo a > $TMPDIR/f'","STOP"),
+        ("${TMPDIR:-x} は読み切れない","echo a > ${TMPDIR:-/x}/f","STOP"),
+        # 4：書き込みの無いコマンドは、cd の先の変数で止めない
+        ("cd $X のあとは読むだけ","cd $X && ls","pass"),("cd $X のあとに git status","cd $X && git status","pass"),
+        ("cd $X のあとに cat | grep","cd $X && cat a | grep b","pass"),
+        ("cd $X のあとに書き込み","cd $X && echo a > "+OK("n.txt"),"STOP"),("cd $X のあとに書き込み（相対）","cd $X && echo a > t.txt","STOP"),
+        ("cd $X のあとに /tmp の git の書き換え","cd $X && git -C "+GT+" checkout abc","STOP"),
+        ("cd $(…) のあとは読むだけ","cd $(pwd) && ls","pass"),
+        ]:
+        ck_case("Bash(最後の直し)："+nm,"Bash",{"command":cmd},at,want)
+    # 3：TMPDIR が未設定のとき、$TMPDIR を使う書き込みは止める
+    ck_case("$TMPDIR 未設定","Bash",{"command":"echo a > $TMPDIR/x.md"},at,"STOP",extra_env={"TMPDIR":None})
+    ck_case("TMPDIR 未設定でも $TMPDIR を使わない書き込みは通る","Bash",{"command":"echo a > "+OK("n.txt")},at,"pass",extra_env={"TMPDIR":None})
+    # 5：スクリプトを分けられない形（unsure）だけが効く入力：sed -i -E+ …（+ は見たことのない文字）。unsure なら、スクリプトも相手に数えるので今いる場所（本人のフォルダ）の相対になって止まる
+    ck_case("sed の見たことのない形（スクリプトも相手に数える）","Bash",{"command":"sed -i -E+ 's/a/b/' "+OK("n.txt")},at,"STOP")
+    ck_case("sed の通常の形は、相手だけ数える","Bash",{"command":"sed -i -E 's/a/b/' "+OK("n.txt")},at,"pass")
 # NFC（M7）：記録は NFC。NFD の名前で書いても同じ場所として通し、別の場所は止める
 CKO4=ck_owner("d",records=lambda own:[{"ts":_now-30,"path":unicodedata.normalize("NFC",os.path.join(own,"02_成果物","x","ばび確かめ"))},
                                       {"ts":_now-30,"path":unicodedata.normalize("NFD",os.path.join(own,"02_成果物","x","がぎ確かめ"))}])  # 記録が NFD の形でも（手で足した行）同じ場所として読む

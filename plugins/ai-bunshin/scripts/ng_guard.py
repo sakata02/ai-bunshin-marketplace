@@ -2769,33 +2769,58 @@ def _inplace_files(args):
     return files if from_opt else files[1:]
 
 
-GIT_READ_ONLY = {"status", "diff", "log", "show", "blame", "rev-parse", "ls-files", "grep", "cat-file"}
+GIT_READ_ONLY = {"status", "diff", "log", "show", "blame", "rev-parse", "ls-files", "grep", "cat-file",
+                 "describe", "rev-list", "ls-tree", "merge-base", "show-ref", "for-each-ref", "shortlog"}
 GIT_BRANCH_FLAGS = {"-a", "-r", "-v", "-vv", "-l", "--list", "--show-current", "--all", "--remotes", "--verbose", "--no-color", "--color"}
 GIT_BRANCH_PREFIXES = ("--sort=", "--format=", "--contains=", "--no-contains=", "--merged=", "--no-merged=", "--points-at=", "--abbrev=")
+GIT_TAG_FLAGS = {"-l", "--list", "-n", "-i", "--ignore-case", "--no-color", "--color", "--column", "--no-column"}
+GIT_CONFIG_GET = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"}
+GIT_CONFIG_FLAGS = GIT_CONFIG_GET | {"--local", "--global", "--system", "--worktree", "--show-origin", "--show-scope", "--name-only", "-z", "--null", "--includes", "--no-includes", "--type=bool", "--bool", "--int"}
+# どこで使っても止める git の形：作業ツリー・.git の付け替え、設定の差し込み、実行ファイルの場所、前置きの環境変数
+GIT_ANYWHERE_BAD_OPTS = ("--work-tree", "--git-dir", "--exec-path", "--separate-git-dir", "--config", "--upload-pack", "--template", "--receive-pack", "--exec")
+GIT_ENV_ASSIGN = re.compile(r"(?<![A-Za-z0-9_])GIT_[A-Z0-9_]+=")
 
 
 def _git_parts(p):
-    """git のコマンドの (サブコマンド, そのあとの語, 今いる場所)。-C は今いる場所に反映する。"""
-    a, cwd, k, sub = p.args, p.cwd, 0, ""
+    """git のコマンドの (サブコマンド, そのあとの語, 今いる場所, 最初のサブコマンドの前に付いた語)。-C は今いる場所に反映する。"""
+    a, cwd, k, sub, pre = p.args, p.cwd, 0, "", []
     while k < len(a):
         x = a[k]
         if x == "-C" and k + 1 < len(a):
-            cwd = os.path.join(cwd, os.path.expanduser(a[k + 1])) if not os.path.isabs(os.path.expanduser(a[k + 1])) else os.path.expanduser(a[k + 1])
+            d = os.path.expanduser(a[k + 1])
+            cwd = d if os.path.isabs(d) else os.path.join(cwd, d)
+            pre += [x, a[k + 1]]
             k += 2
         elif x in ("-c", "--git-dir", "--work-tree", "--namespace") and k + 1 < len(a):
+            pre += [x, a[k + 1]]
             k += 2
         elif x.startswith("-"):
+            pre.append(x)
             k += 1
         else:
             sub = x
             break
-    return sub, a[k + 1:], cwd
+    return sub, a[k + 1:], cwd, pre
+
+
+def _git_bad_anywhere(pre, rest, sub=""):
+    """どこで使っても止める git の形（/tmp の中でも）：-c・--git-dir・--work-tree・--exec-path などの付け替え・差し込み。
+    -c はサブコマンドの前（設定の差し込み）と clone のあと（git clone -c）だけ。git log -c などは読むだけなので止めない。"""
+    for x in pre:
+        if x == "-c" or (x.startswith("-c") and "=" in x and x[2:3].isalpha()):
+            return True
+    if sub == "clone" and any(x == "-c" or x.startswith("-c") and "=" in x and x[2:3].isalpha() for x in rest):
+        return True
+    return any(x.startswith(GIT_ANYWHERE_BAD_OPTS) for x in list(pre) + list(rest))
 
 
 def _git_read_only(sub, rest):
     """読むだけの git か（全体一致。ここにない書き換え系・知らないサブコマンドは読むだけとみなさない）。"""
-    if any(x.startswith(GIT_BAD_LONG) for x in rest):
+    bad = tuple(b for b in GIT_BAD_LONG if not (sub == "diff" and b == "--no-index"))  # diff --no-index は --output が無ければ読むだけ
+    if any(x.startswith(bad) for x in rest):
         return False
+    if sub == "grep" and any(x.startswith("-O") for x in rest):
+        return False  # -O<コマンド> はコマンドを動かす
     if sub == "":
         return True  # git --version・git --help
     if sub in GIT_READ_ONLY:
@@ -2803,9 +2828,18 @@ def _git_read_only(sub, rest):
     if sub == "branch":
         listing = any(x in ("-l", "--list") for x in rest)
         return all(x in GIT_BRANCH_FLAGS or x.startswith(GIT_BRANCH_PREFIXES) or (listing and not x.startswith("-")) for x in rest)
+    if sub == "tag":
+        listing = any(x in ("-l", "--list") for x in rest)
+        return listing and all(x in GIT_TAG_FLAGS or x.startswith(("--sort=", "--format=", "--contains=", "--merged=", "--no-merged=", "--points-at=")) or not x.startswith("-") for x in rest)
     if sub == "worktree":
         pos = [x for x in rest if not x.startswith("-")]
         return pos[:1] == ["list"] and all(x in ("list", "--porcelain", "-z", "--verbose", "-v") for x in rest)
+    if sub == "stash":
+        return rest[:1] == ["list"] and all(x == "list" or x.startswith("-") or x.startswith("stash@") for x in rest) and not any(x.startswith(GIT_BAD_LONG) for x in rest)
+    if sub == "remote":
+        return rest in ([], ["-v"], ["--verbose"]) or (len(rest) == 2 and rest[0] == "get-url" and not rest[1].startswith("-"))
+    if sub == "config":
+        return any(x in GIT_CONFIG_GET for x in rest) and all(x in GIT_CONFIG_FLAGS or not x.startswith("-") for x in rest)
     return False
 
 
@@ -2817,9 +2851,9 @@ ZIP_VALUE_OPTS = {"-b", "-n", "-t", "-tt", "-P", "-O", "-x", "-i", "-z", "-fz", 
 
 def checker_extra_targets(p):
     """write_targets が数えていない「出力の先」（tar c・zip・sort -o・split・gzip 系・sed の w・awk のリダイレクト・git clone）と、
-    読むだけでない git。(出力の先のリスト [(文字列, 基準の場所)], 読むだけでない git か)。node -e・python -c など読めない台本の中は見ない。"""
+    読むだけでない git。(出力の先のリスト [(文字列, 基準の場所)], 止める git か, 書き換える git か)。node -e・python -c など読めない台本の中は見ない。"""
     c, a, base = p.cmd, p.args, p.cwd
-    out, bad_git = [], False
+    out, bad_git, git_writes = [], False, False
     na = _nonopt(a)
     if c in ("tar", "bsdtar", "gtar"):
         flags = "".join(x.lstrip("-") for x in a if re.match(r"^-[A-Za-z]+$", x))
@@ -2888,8 +2922,10 @@ def checker_extra_targets(p):
         if "inplace" in a:
             out += na[1:]
     elif c == "git":
-        sub, rest, gcwd = _git_parts(p)
-        if sub == "clone":
+        sub, rest, gcwd, gpre = _git_parts(p)
+        if _git_bad_anywhere(gpre, rest, sub) or any(GIT_ENV_ASSIGN.match(w) for w in p.words):
+            bad_git = True
+        elif sub == "clone":
             pos = [x for x in rest if not x.startswith("-")]
             if len(pos) >= 2:
                 out.append(pos[1])
@@ -2897,11 +2933,13 @@ def checker_extra_targets(p):
                 nm = os.path.basename(pos[0].rstrip("/"))
                 out.append((nm[:-4] if nm.endswith(".git") else nm) or ".")
             base = gcwd
+            git_writes = True
         elif not _git_read_only(sub, rest):
             # 書き換える git。作業用コピー（/tmp・$TMPDIR の中）の中なら何でもよい。そうでなければ止める
             if not any(is_under(_real_nfc(gcwd), r) for r in temp_roots()):
                 bad_git = True
-    return [(t, base) for t in out if t], bad_git
+            git_writes = True
+    return [(t, base) for t in out if t], bad_git, git_writes
 
 
 def temp_roots():
@@ -2917,9 +2955,15 @@ def temp_roots():
     return out
 
 
-CHECKER_GIT_LABEL = "確かめる人（checker）の git は読むだけのもの（status・diff・log・show・blame など）か、/tmp の作業用コピーの中だけ"
+CHECKER_GIT_LABEL = ("確かめる人（checker）の git は、読むだけのもの（status・diff・log・show・blame・describe・rev-list など）か、/tmp の作業用コピーの中だけ。"
+                     "-c・--git-dir・--work-tree・--exec-path・GIT_DIR= などの付け替えは /tmp の中でも使えない")
 CHECKER_VAR_LABEL = "確かめる人（checker）の書き込み先か cd の行き先に変数・コマンド置換（$・`）があり、行き先を読み切れない（$TMPDIR だけは使える）"
 CHECKER_NUL_LABEL = "確かめる人（checker）のコマンドに NUL（\\x00）が含まれている"
+
+
+TMPDIR_REF = re.compile(r"\$(?:\{TMPDIR\}|TMPDIR(?![A-Za-z0-9_]))")
+TMPDIR_ASSIGN = re.compile(r"(?<![A-Za-z0-9_])TMPDIR=")
+CHECKER_TMPDIR_LABEL = "確かめる人（checker）のコマンドで TMPDIR を書き換えている（$TMPDIR の行き先を変えられない）"
 
 
 def _has_var(t):
@@ -2944,27 +2988,35 @@ def checker_write_targets(payload, root):
     if "\x00" in full:
         return [], CHECKER_NUL_LABEL
     flat = normalize(full)
+    if TMPDIR_ASSIGN.search(flat):
+        return [], CHECKER_TMPDIR_LABEL  # $TMPDIR の行き先を自分で変えられると、置き換えて比べる意味がなくなる
+    if GIT_ENV_ASSIGN.search(flat) and re.search(r"(?<![A-Za-z0-9_-])git(?![A-Za-z0-9_-])", flat):
+        return [], CHECKER_GIT_LABEL  # GIT_DIR=・GIT_WORK_TREE= など。git の向け先を付け替えられる
     tmp = os.environ.get("TMPDIR")
-    if "$TMPDIR" in flat or "${TMPDIR}" in flat:
+    if TMPDIR_REF.search(flat):
         if not tmp:
             return [], CHECKER_VAR_LABEL
-        flat = flat.replace("${TMPDIR}", tmp).replace("$TMPDIR", tmp)  # 先頭が $TMPDIR の書き込み先を、hook の環境変数 TMPDIR で比べる
+        flat = TMPDIR_REF.sub(lambda m: tmp, flat)  # $TMPDIR・${TMPDIR} だけを hook の環境変数 TMPDIR で置き換えて比べる（$TMPDIR_foo は置き換えない）
     an = analyze(flat, base_cwd(payload, root))
     if an.unreadable or an.too_long:
         return [], (CHECKER_UNREADABLE_LABEL if WRITE_WORDS.search(flat) else None)
     out = []
+    cd_var = False  # cd の行き先に変数があった（そのあとの相対パスの行き先が読めない）。後ろに書き込み先があるときだけ止める
     for p in an.parts:
         if p.cmd in ("cd", "pushd") and any(_has_var(x) for x in p.args):
-            return [], CHECKER_VAR_LABEL  # cd の行き先が読めないと、そのあとの相対パスの行き先が読めない
+            cd_var = True
+            continue
         items = write_targets(p)
         if p.cmd in ("sed", "perl", "ruby") and any(re.match(r"^-[A-Za-z]*i", x) or x.startswith("--in-place") for x in p.args):
             items = [(t, p.cwd) for t in _inplace_files(p.args)] + [(t, p.cwd) for t in p.redirs]
-        extra, bad_git = checker_extra_targets(p)
+        extra, bad_git, git_writes = checker_extra_targets(p)
         if bad_git:
             return [], CHECKER_GIT_LABEL
         if p.cmd in ("tar", "bsdtar", "gtar", "zip", "sort", "split", "gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzstd",
                      "compress", "uncompress", "sed", "awk", "gawk", "mawk", "nawk", "git"):
             items = list(items) + extra
+        if cd_var and (items or git_writes):
+            return [], CHECKER_VAR_LABEL
         for text, base in items:
             if _has_var(text):
                 return [], CHECKER_VAR_LABEL

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""部下（maker・checker）を呼ぶ前と、返ってきたときの hook（T460 設計 v9 の4章③⑤と5章）。
+"""部下（maker・checker）を呼ぶ前の hook（T460 設計 v9 の4章③と5章）。
 
-入口は1つ。hook の入力（標準入力の JSON）の hook_event_name で分ける。
-- PreToolUse（matcher Agent）：呼ぶ相手（tool_input.subagent_type）が maker・checker のときだけ、指示書（tool_input.prompt）を見る。
+入口は1つ（PreToolUse・matcher Agent）。hook の入力は標準入力の JSON。
+- 呼ぶ相手（tool_input.subagent_type）が maker・checker のときだけ、指示書（tool_input.prompt）を見る。
     1. 「種別：」の行が無い → 止める
     2. 種別が「見積もり・会議・振り返り・調べもの」→ 通す（読むスキルも置き場も見ない）。種別が「作業」「確かめ」以外の言葉 → 止める
     3. 種別が「作業」「確かめ」：指示書の「読むスキル」⊆ タスクの欄（tasks.json の skills。欄が無いタスクは type の既定表）、
@@ -11,8 +11,10 @@
        通ったら 00_タスク管理/data/checker_paths.jsonl に1行足す（ng_guard.py が6時間のあいだ、そのパスへの書き込みを許す）
     maker・checker 以外（Explore・外のリポジトリの専用エージェント・今の7人）は何も見ずに通す。続きの SendMessage はここを通らない。
   止めるときは終了コード 2 と、足りないものを1文で標準エラーに出す。
-- SubagentStop（⑤）：agent_type が maker・checker で、最後の返事に「読んだスキル」が無ければ警告だけ出す（止めない）。
-  返事の頭が「止まった」なら警告も出さない。警告は systemMessage（標準出力の JSON）で返す。
+- SubagentStop は見ない（2026-12-09 の実物の試しで、警告の systemMessage が指揮官に届かなかったため外した。⑤は checker の突き合わせだけ）。
+  hooks.json にも入れない。入ってきても何もしない。
+- 指示書を読むのは「頭の行」だけ：先頭の空行を飛ばして、次の空行か「##」の行の前まで。差し戻しの指摘を本文に貼っても、
+  引用の中の「種別：」「タスク：」を読まない。頭の行に「タスク：T0XX」が要る（種別が作業・確かめのとき。無ければ止める）。
 
 この hook が壊れたとき（思わぬ例外）は、止めずに通す（標準エラーに理由を書いて終了コード 1）。
 読み忘れの守りであって、安全の最後の砦は ng_guard.py（checker の書き込み先の縛り）だから。
@@ -136,11 +138,21 @@ def parse_kind(value):
     return strip_paren(value).strip().strip("*`「」").strip()
 
 
-def task_numbers(prompt):
-    """T 番号。「タスク：T460」の行があればその番号を先に、無ければ指示書の中で最初に出てくる番号。"""
-    pat = r"(?<![A-Za-z0-9])T(\d{2,5})(?!\d)"
-    own = re.findall(pat, field(prompt, "タスク") or "")
-    return own + re.findall(pat, prompt)
+def head_lines(prompt):
+    """指示書の頭の行：先頭の空行を飛ばし、次の空行か「#」の見出し行の前まで。"""
+    out = []
+    for ln in prompt.splitlines():
+        if not out and not ln.strip():
+            continue
+        if not ln.strip() or re.match(r"^\s*#{1,6}\s", ln):
+            break
+        out.append(ln)
+    return "\n".join(out)
+
+
+def task_numbers(head):
+    """頭の行の「タスク：T460」の番号。"""
+    return re.findall(r"(?<![A-Za-z0-9])T(\d{2,5})(?!\d)", field(head, "タスク") or "")
 
 
 def load_task(root, tid):
@@ -298,23 +310,24 @@ def judge_call(payload):
     root = find_root(payload)
     if root is None:
         return None, None  # 本人のフォルダの外（タスクの欄を照らせない）
-    if field_count(prompt, "種別") >= 2:
-        return "指示書の「種別」の行が2つ以上あります。1つにしてください", None
-    kind = parse_kind(field(prompt, "種別"))
+    head = head_lines(prompt)
+    if field_count(head, "種別") >= 2:
+        return "指示書の頭の行に「種別」の行が2つ以上あります。1つにしてください", None
+    kind = parse_kind(field(head, "種別"))
     if kind is None:
-        return "指示書に「種別：作業（または 確かめ・見積もり・会議・振り返り・調べもの）」の行がありません", None
+        return "指示書の頭の行に「種別：作業（または 確かめ・見積もり・会議・振り返り・調べもの）」の行がありません（頭の行＝最初の空行か ## の行まで）", None
     if kind in PASS_KINDS:
         return None, None
     if kind not in WORK_KINDS:
         return f"指示書の「種別」が「{kind}」です。作業・確かめ・見積もり・会議・振り返り・調べもの のどれかで書いてください", None
-    nums = task_numbers(prompt)
+    nums = task_numbers(head)
     if not nums:
-        return "指示書に T 番号（例 T460）が見つかりません。タスクの「読むスキル」の欄と照らせないので、タスクの番号を書いてください", None
+        return "指示書の頭の行に タスク：T0XX を書いてください（タスクの「読むスキル」の欄と照らすため。頭の行＝最初の空行か ## の行まで）", None
     tid = "T" + nums[0]
     task = load_task(root, tid)
     if task is None:
         return f"{tid} が tasks.json に見つかりません。タスクの「読むスキル」の欄と照らせません", None
-    asked = parse_skills(field(prompt, "読むスキル"))
+    asked = parse_skills(field(head, "読むスキル"))
     listed, default, extra = task_skill_set(task, role)
     allowed = listed if listed is not None else (default | extra)
     if not asked:
@@ -327,10 +340,10 @@ def judge_call(payload):
         return (f"指示書の「読むスキル」が、{tid} の type・デザイン・記事の既定（{('、'.join(sorted(default)) or 'なし')}）"
                 "のどれも含んでいません"), None
     if role == "checker":
-        place_line = field(prompt, "結果の置き場")
+        place_line = field(head, "結果の置き場")
         if place_line is None:
             return "確かめる人の指示書に「結果の置き場：<絶対パス>」（返事だけなら「結果の置き場：なし（返事だけ）」）の行がありません", None
-        works = work_places(root, field(prompt, "作業場所"))
+        works = work_places(root, field(head, "作業場所"))
         place, why = check_place(place_line, root, works)
         if why:
             return why, None
@@ -350,48 +363,6 @@ def pre(payload):
     return 0
 
 
-# ---- SubagentStop（⑤） ----
-
-EMPTY_SKILLS = re.compile(r"^(?:は)?[\s、。.\-ー―—:：]*(?:なし|無し|ない|無|空|未記入|不明|書いていません|書いてありません|記載(?:は)?(?:ありません|なし)|ありません)?[\s。.]*$"
-                          r"|書いていません|書いてありません|記載(?:は)?(?:ありません|なし)")
-
-
-def _skills_line_empty(msg):
-    """「読んだスキル」の欄の中身が空・「なし」・「書いていません」か。ラベルと同じ行、空なら次の空でない行（見出し・表の区切りは飛ばす）を見る。"""
-    i = msg.index("読んだスキル")
-    rest = msg[i + len("読んだスキル"):]
-    first, _, tail = rest.partition("\n")
-    body = re.sub(r"[*`|]", "", first).strip()
-    body = re.sub(r"^[:：\s]+", "", body)
-    if not body:
-        for ln in tail.splitlines():
-            t = re.sub(r"[*`|]", "", ln).strip()
-            if not t:
-                continue
-            if t.startswith("#") or set(t) <= set("-: "):
-                break
-            body = re.sub(r"^[-・\s]+", "", t)
-            break
-    return bool(EMPTY_SKILLS.search(body))
-
-
-def stop(payload):
-    at = payload.get("agent_type")
-    if not isinstance(at, str) or TARGET_SUBAGENTS.get(at) is None:
-        return 0
-    msg = payload.get("last_assistant_message")
-    msg = msg if isinstance(msg, str) else ""
-    if "読んだスキル" in msg:
-        if not _skills_line_empty(msg):
-            return 0
-    head = re.sub(r"^[\s#*>\-・`_]+", "", msg)
-    if head.startswith("止まった"):
-        return 0
-    print(json.dumps({"systemMessage": f"警告：{at} の報告に「読んだスキル」の欄がありません（差し戻しはしません）。"
-                                       "確かめる人が、指示書の読むスキルと突き合わせてください"}, ensure_ascii=False))
-    return 0
-
-
 def main():
     try:
         payload = json.loads(sys.stdin.read())
@@ -399,7 +370,7 @@ def main():
             return 0
         ev = payload.get("hook_event_name")
         if ev == "SubagentStop":
-            return stop(payload)
+            return 0  # 見ない（警告が指揮官に届かなかったため外した）
         if ev == "PreToolUse" or "tool_input" in payload:
             return pre(payload)
         return 0
