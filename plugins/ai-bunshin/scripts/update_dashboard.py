@@ -442,6 +442,13 @@ TYPE_SKILLS = {"資料": ["文書"], "開発": ["開発"], "分析": ["データ
 ARTICLE_SKILLS = ["記事", "校閲"]      # 記事（type が資料で、題か category に「テックブログ」を含むもの）の既定。文書は type の既定で入る
 DESIGN_SKILLS = ["デザイン"]            # design: true の既定
 CHECK_SKILL = "確かめ"                  # 確かめだけの仕事（skills の欄にこれを入れる）
+# skills の書き方の小さなゆれ（前の「work-」「base-」「S:」「ai-bunshin:」を外したあとの言葉 → 決まった値）
+SKILL_ALIASES = {"dev": "開発", "development": "開発", "doc": "文書", "docs": "文書", "document": "文書", "article": "記事",
+                 "proofread": "校閲", "ui-test": "画面テスト", "uitest": "画面テスト", "design": "デザイン",
+                 "data": "データ集計", "training": "研修", "check": "確かめ", "checker": "確かめ", "確かめる": "確かめ"}
+# 今の7人の定義が受け持つ業務のスキル（金曜のまとめで、maker・checker の呼ばれた数をどの人に足すかの目安）
+LEGACY_SKILLS = {"buka-a": {"文書", "記事", "校閲"}, "buka-b": {"文書", "記事", "校閲"}, "dev-a": {"開発", "画面テスト"},
+                 "dev-b": {"開発", "画面テスト"}, "design": {"デザイン"}, "analyst": {"データ集計"}, "trainer": {"研修"}}
 ARTICLE_WORD = "テックブログ"
 
 
@@ -466,6 +473,7 @@ def task_skills(t):
         for pre in ("ai-bunshin:", "work-", "base-", "S:"):
             if x.startswith(pre):
                 x = x[len(pre):]
+        x = SKILL_ALIASES.get(x.lower(), x)
         if x:
             out.add(x)
     return out or None
@@ -1597,7 +1605,8 @@ def assignment_warnings(tasks):
         if ROLE_OF.get(asg) == "checker" and CHECK_SKILL not in skills:
             out.append(f"{t['id']}：作る人が {role_name(asg)} なのに、読むスキルの欄に「{CHECK_SKILL}」が無い")
         defaults = default_skills(t)
-        if defaults and not (skills & defaults):
+        # 「確かめ」だけの欄は、type の既定で見る（既定を含むかは見ない）
+        if defaults and skills - {CHECK_SKILL} and not (skills & defaults):
             out.append(f"{t['id']}：読むスキルの欄（{'・'.join(sorted(skills))}）が {typ} の既定（{'・'.join(sorted(defaults))}）を1つも含まない")
     return out
 
@@ -2507,9 +2516,20 @@ def team_summary(ctx, today):
              f"（共通 {len(members)}、本人用 {len(local_agents)}{'：' + '・'.join(local_agents) if local_agents else ''}"
              f"{'、使わない：' + '・'.join(MEMBER_LABEL.get(m, m) for m in sorted(TEAM_OFF)) if TEAM_OFF else ''}）"]
     def mine(m, t):
-        """そのタスクがその人の仕事か。数える maker・checker は、今の名前で書かれた仕事（buka-a など）も自分の仕事に数える。"""
+        """そのタスクがその人の仕事か。
+        ・数える maker・checker は、今の名前で書かれた仕事（buka-a など）も自分の仕事に数える
+        ・今の7人は、maker・checker の値で書かれた仕事も、同じ役なら自分の仕事に数える（6-1 の読み替えの逆）。
+          skills の欄で業務が分かるときは、その業務を受け持つ人にだけ足す（欄が無い・業務が分からないときは、同じ役の全員に足す）。
+          足さないと、maker・checker で書いたとたんに今の7人が全員「やめる候補」に出てしまう"""
         who = (t.get("assignee"), t.get("reviewer"))
-        return m in who or (m in NEW_MEMBERS and any(ROLE_OF.get(w) == m for w in who))
+        if m in who or (m in NEW_MEMBERS and any(ROLE_OF.get(w) == m for w in who)):
+            return True
+        if m in LEGACY_MEMBERS and ROLE_OF[m] in who:
+            skills = task_skills(t)
+            same_role = [x for x in LEGACY_MEMBERS if ROLE_OF[x] == ROLE_OF[m]]
+            relevant = [x for x in same_role if skills and LEGACY_SKILLS[x] & skills]
+            return m in (relevant or same_role)
+        return False
 
     for m in members + local_agents:
         n7 = sum(1 for t in tasks if mine(m, t) and touched(t, last7))

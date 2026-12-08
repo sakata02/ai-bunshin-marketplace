@@ -139,6 +139,18 @@ w = warns(base_task("T001", type="本人の仕事", assignee="dev-a", reviewer="
 check("既定の無い type（本人の仕事など）は skills の既定を見ない", w == [], w)
 
 # 欄の形が崩れていても止まらない
+w = warns(base_task("T001", type="開発", assignee="dev-a", reviewer="dev-b", skills=["work-dev"]),
+          base_task("T002", type="資料", assignee="buka-a", reviewer="buka-b", skills=["work-doc"]),
+          base_task("T003", type="開発", assignee="dev-b", reviewer="指揮官", skills=["確かめる", "開発"]),
+          base_task("T004", type="開発", assignee="dev-b", reviewer="指揮官", skills=["確かめ", "work-dev"]),
+          base_task("T005", type="研修", assignee="trainer", reviewer="buka-b", skills=["Training"]),
+          base_task("T006", type="開発", assignee="dev-a", reviewer="dev-b", skills=["画面テスト", "dev"]))
+check("書き方のゆれ（work-dev・work-doc・確かめる・Training・dev）を決まった値にそろえる（誤警告しない）", w == [], w)
+w = warns(base_task("T001", type="開発", assignee="dev-b", reviewer="指揮官", skills=["確かめ"]),
+          base_task("T002", type="資料", assignee="buka-b", reviewer="指揮官", skills=["確かめ"], design=True))
+check("「確かめ」だけの欄は、type の既定を含むかを見ない（警告しない）。確かめ・作る人が checker でも", w == [], w)
+w = warns(base_task("T001", type="開発", assignee="dev-b", reviewer="指揮官", skills=["確かめ", "文書"]))
+check("「確かめ」のほかに別の業務だけを入れたときは、type の既定を含まない警告が出る", has(w, "T001", "既定", "開発"), w)
 w = warns(base_task("T001", type="開発", assignee="dev-a", reviewer="dev-b", skills=[]),
           base_task("T002", type="開発", assignee="dev-a", reviewer="dev-b", skills=None),
           base_task("T003", type="開発", assignee="dev-a", reviewer="dev-b", skills=123),
@@ -205,6 +217,21 @@ tl = team_lines([OLD, base_task("T001", type="開発", assignee="dev-a", reviewe
 mk = next(l for l in tl if "（maker）" in l)
 ck = next(l for l in tl if "（checker）" in l)
 check("今の名前の仕事は maker・checker の件数に読み替えて数える", "直近7日 1 件" in mk and "直近7日 1 件" in ck, (mk, ck))
+
+OLD_ALL = [dict(OLD, id=f"T00{i}", assignee=a, reviewer=r) for i, (a, r) in
+           enumerate([("buka-a", "buka-b"), ("dev-a", "dev-b"), ("design", None), ("analyst", None), ("trainer", None)], start=1)]
+OLD_ALL = [dict(t, type="開発") for t in OLD_ALL]
+tl = team_lines(OLD_ALL + [base_task("T050", type="開発", assignee="maker", reviewer="checker", **RECENT)])
+cands = [l for l in tl if "やめる候補" in l]
+check("maker・checker の値で書いた最近の仕事（欄なし）：今の7人は、同じ役として数えるので1人も「やめる候補」に出ない", cands == [], cands)
+tl = team_lines(OLD_ALL + [base_task("T050", type="開発", assignee="maker", reviewer="checker", skills=["開発"], **RECENT)])
+cands = "".join(l for l in tl if "やめる候補" in l)
+check("欄で業務が分かるとき（開発）：開発の2人（部下C・D）だけに足す。ほかの人は今までどおりやめる候補",
+      "部下C" not in cands and "部下D" not in cands and all(x in cands for x in ("部下A", "部下B", "部下E", "部下F", "部下G")), cands)
+tl = team_lines(OLD_ALL + [base_task("T050", type="資料", assignee="checker", reviewer="指揮官", skills=["確かめ", "デザイン"], **RECENT)])
+cands = "".join(l for l in tl if "やめる候補" in l)
+check("確かめる人（checker）の仕事は、確かめる側の人にだけ足す（作る側の部下は足さない）。業務がデザインなら該当する確かめる人がいないので、確かめる側の全員（部下B・D）に足す",
+      "部下B" not in cands and "部下D" not in cands and "部下A" in cands, cands)
 
 two = [OLD] + [base_task(f"T10{i}", type="資料", assignee="buka-a", reviewer="buka-b", note="役：法務の目", **RECENT) for i in (1, 2)]
 tl = team_lines(two)
