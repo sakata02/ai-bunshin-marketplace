@@ -124,8 +124,13 @@ T460_NEW_BODY = (
     '読むスキル：（タスクの skills の欄か',
     '作業場所：（確かめる対象の絶対パス。無ければ',
     '結果の置き場：（確かめる人の指示書だけ。`結',
-    '- 指示書の頭の5行（種別・type・読むス',
+    'タスク：T0XX',
+    '- 指示書の頭の6行（タスク・種別・type',
+    '- 作法ノートのパスは、読むスキルの行ではな',
+    '- 例：画面テストの台本作りは確かめる人で呼ぶ',
 )
+# 上の新しい本体の行のうち、決まりの中身として残っているべき言葉（7501598：指示書の頭の6行）。a5 が、本体にこれが全部あることを見る
+T460_NEW_BODY_WORDS = ("タスク：T0XX", "空行を挟まずに", "頭の行のすぐ後", "守ること", "差し戻しの指摘（確かめる人の指摘の本文）", "作法ノートのパス", "画面テストの台本作りは確かめる人で呼ぶ", "`種別：確かめ`・`読むスキル：画面テスト`")
 # 書き換えのときに details に新しく書いた行（行の頭の22文字）。a4 は、これ以外の新しい行があれば落ちる
 T460_NEW_DETAIL = (
     '- `type`：`資料` / `調査・分析',
@@ -363,6 +368,8 @@ def a5_new_lines_in_body_are_only_pointers_and_the_tail_table():
            and not l.startswith(T460_NEW_BODY)]
     print(f"       本体の新しい行：{len(new)} 行（うち末尾の節 {sum(1 for i, _ in new if i >= tail_at)} 行）")
     assert not bad, f"案内でも末尾の節でもない新しい行：{bad[:3]}"
+    gone = [w for w in T460_NEW_BODY_WORDS if w not in BODY]
+    assert not gone, f"本体から消えた言葉（指示書の頭の6行）：{gone}"
     # 末尾の節の説明は、指示書にある3つ（1回・迷ったら読む・部下は読まない）だけ
     tail = [l for l in BODY_LINES[tail_at + 1:] if l.strip() and not l.startswith("|")]
     bullets = [l for l in tail if l.startswith("- ")]
