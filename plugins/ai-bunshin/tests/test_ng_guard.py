@@ -948,5 +948,116 @@ for nm,tool,inp,want in [
     r=run(tool,inp)
     if r!=want: fail+=1; print("G3 CRLF",nm,"got",r,"want",want)
 setcl(); setcfg()
+# ---- T460 実装B：確かめる人（checker）の書き込みの縛り（設計 v9 の5章・D20。10章の「見張りの checker の判定」「結果の置き場」）----
+# agent_type が checker か …:checker のときだけ、Edit・Write・MultiEdit・NotebookEdit と Bash の書き込みの先を、
+# 「00_タスク管理/data/checker_paths.jsonl の6時間以内の行のパスの和」と /tmp・$TMPDIR の中だけにする。agent_type が無い・知らない値は今のまま
+print("## T460 checker の書き込み")
+import time as _time
+CK_TMPD=tempfile.mkdtemp(prefix="ngcktmp_")  # hook に渡す $TMPDIR（本人のフォルダを含まない別の場所）
+def ck_owner(name, ng_allow=None, records=None):
+    own=os.path.realpath(tempfile.mkdtemp(prefix="ngck_"+name+"_"))
+    os.makedirs(os.path.join(own,"設定")); os.makedirs(os.path.join(own,"00_タスク管理","data"))
+    for d in ("okiba","okiba2","other","old"): os.makedirs(os.path.join(own,"02_成果物","x",d))
+    json.dump({"ng_allow":ng_allow or []},open(os.path.join(own,"設定","config.json"),"w")); open(os.path.join(own,"00_タスク管理","data","tasks.json"),"w").write("{}")
+    if records is not None:
+        with open(os.path.join(own,"00_タスク管理","data","checker_paths.jsonl"),"w") as f:
+            for line in records(own): f.write((line if isinstance(line,str) else json.dumps(line, ensure_ascii=False))+"\n")
+    return own
+def ck_run(own, tool, inp, at, extra_env=None):
+    pl={"tool_name":tool,"tool_input":inp,"cwd":own}
+    if at is not None: pl["agent_type"]=at
+    p=subprocess.run(["python3",G],input=json.dumps(pl),capture_output=True,text=True,cwd=own,env={**os.environ,"CLAUDE_PROJECT_DIR":own,"TMPDIR":CK_TMPD,**(extra_env or {})})
+    return "STOP" if "deny" in p.stdout else "pass"
+_now=_time.time()
+def _recs(own):
+    x=lambda d: os.path.join(own,"02_成果物","x",d)
+    return [{"ts":_now-60,"path":x("okiba"),"head":"T1"},{"ts":_now-5*3600,"path":x("okiba2"),"head":"T2"},
+            {"ts":_now-6*3600-120,"path":x("old"),"head":"T3"},"これはJSONではない行",{"ts":"x","path":"/tmp"},{"ts":_now-10,"path":"02_成果物/x/other"},
+            {"ts":_now+3600,"path":x("other")}]  # 壊れた行・相対パス・未来の時刻は許さない
+CKO=ck_owner("a",ng_allow=["^rm /tmp/ngck_ok","^git push","^kill 12345$","^gh pr create"],records=_recs)
+CX=lambda d,f="a.md": os.path.join(CKO,"02_成果物","x",d,f)
+CK_NAMES=["checker","ai-bunshin:checker","other-plugin:checker"]
+def ck_case(nm, tool, inp, at, want, own=None, **kw):
+    global fail
+    got=ck_run(own or CKO, tool, inp, at, **kw)
+    if got!=want: fail+=1; print("CK",nm,"agent_type=",at,"got",got,"want",want)
+# agent_type が無い・checker ではない・知らない値は、今のまま（何も足さない）
+for at in (None,"","ai-bunshin:maker","maker","foo:bar","checker-x","ai-bunshin:checkers",5):
+    for nm,tool,inp in [("置き場の外 Write",  "Write",{"file_path":CX("other")}),("Bash の外への書き込み","Bash",{"command":"echo a > "+CX("other","n.txt")})]:
+        ck_case("今のまま："+nm,tool,inp,at,"pass")
+for at in CK_NAMES:
+    # Write・Edit・MultiEdit・NotebookEdit
+    for tool,k in (("Write","file_path"),("Edit","file_path"),("MultiEdit","file_path"),("NotebookEdit","notebook_path")):
+        ck_case(tool+" 置き場の中",tool,{k:CX("okiba")},at,"pass")
+        ck_case(tool+" 置き場の外",tool,{k:CX("other")},at,"STOP")
+    ck_case("並べた2つの和（1つ目）","Write",{"file_path":CX("okiba")},at,"pass")
+    ck_case("並べた2つの和（2つ目）","Write",{"file_path":CX("okiba2")},at,"pass")
+    ck_case("6時間で切れる","Write",{"file_path":CX("old")},at,"STOP")
+    ck_case("記録に無い場所","Write",{"file_path":CX("other")},at,"STOP")
+    ck_case("未来の時刻の行は許さない","Write",{"file_path":CX("other")},at,"STOP")
+    ck_case("壊れた行・相対パスの行は許さない（本人のフォルダの中）","Write",{"file_path":os.path.join(CKO,"02_成果物","x","a.md")},at,"STOP")
+    ck_case("/tmp は書ける","Write",{"file_path":"/tmp/ngck_t460.md"},at,"pass")
+    ck_case("$TMPDIR は書ける","Write",{"file_path":os.path.join(CK_TMPD,"w.md")},at,"pass")
+    ck_case("相対パス（今いる場所は本人のフォルダ）の置き場の外","Write",{"file_path":"02_成果物/x/other/a.md"},at,"STOP")
+    ck_case(".. で置き場から出る","Write",{"file_path":os.path.join(CKO,"02_成果物","x","okiba","..","other","a.md")},at,"STOP")
+    ck_case("本人のフォルダの外（置き場に無い）","Write",{"file_path":os.path.expanduser("~/ngck_outside.md")},at,"STOP")
+    # Bash の書き込み
+    for nm,cmd,want in [
+        ("リダイレクト 置き場の中","echo a > "+CX("okiba","n.txt"),"pass"),
+        ("リダイレクト 置き場の外","echo a > "+CX("other","n.txt"),"STOP"),
+        ("2>/dev/null・2>&1 は書き込みに数えない","ls 02_成果物 2>/dev/null; ls 02_成果物 2>&1 | head","pass"),
+        ("リダイレクト /dev/null","echo a > /dev/null","pass"),
+        ("sed -i 置き場の中（スクリプトの文字列を先に数えない）","sed -i '' 's/a/b/' "+CX("okiba","n.txt"),"pass"),
+        ("sed -i -e 置き場の中","sed -i -e 's/a/b/' -e 's/c/d/' "+CX("okiba","n.txt"),"pass"),
+        ("sed -i 置き場の外","sed -i '' 's/a/b/' "+CX("other","n.txt"),"STOP"),
+        ("ヒアドキュメントで置き場へ","cat > "+CX("okiba","s.md")+" <<'EOF'\nhi\nEOF","pass"),
+        ("ヒアドキュメントで置き場の外へ","cat > "+CX("other","s.md")+" <<'EOF'\nhi\nEOF","STOP"),
+        ("tee 置き場の外","echo a | tee "+CX("other","t.md"),"STOP"),
+        ("cp 元は外・先は置き場","cp "+CX("other","a.md")+" "+CX("okiba","a.md"),"pass"),
+        ("cp 先が外","cp "+CX("okiba","a.md")+" "+CX("other","a.md"),"STOP"),
+        ("mkdir -p 置き場の中","mkdir -p "+CX("okiba","d1/d2"),"pass"),
+        ("mkdir -p 置き場の外","mkdir -p "+CX("other","d1"),"STOP"),
+        ("cd 置き場 && 相対で書く","cd "+CX("okiba","")+" && echo a > t.txt","pass"),
+        ("cd 外 && 相対で書く","cd "+CX("other","")+" && echo a > t.txt","STOP"),
+        ("python で外へ（引用符つきのパス）","python3 - <<'EOF'\nopen('"+CX("other","z.txt")+"','w').write('x')\nEOF","STOP"),
+        ("python で置き場へ","python3 - <<'EOF'\nopen('"+CX("okiba","z.txt")+"','w').write('x')\nEOF","pass"),
+        ("/tmp への書き込み","echo a > /tmp/ngck_t460b.txt","pass"),
+        ("読むだけ（cat・grep・ls・git status・git diff）","cat "+CX("other","a.md")+" | grep a; ls "+CX("other","")+"; git status; git diff","pass"),
+        ]:
+        ck_case("Bash："+nm,"Bash",{"command":cmd},at,want)
+    # リンクで置き場の外へ出る
+    lk=os.path.join(CKO,"02_成果物","x","okiba","近道")
+    if not os.path.lexists(lk): os.symlink(os.path.join(CKO,"02_成果物","x","other"),lk)
+    ck_case("置き場の中のリンクが外を指す（Write）","Write",{"file_path":os.path.join(lk,"a.md")},at,"STOP")
+    ck_case("置き場の中のリンクが外を指す（Bash）","Bash",{"command":"echo a > "+os.path.join(lk,"b.md")},at,"STOP")
+# 本人の許可する例外（ng_allow）は、checker には削除・プロセスの停止の形だけ当てる（R12）
+for at,cmd,want in [(None,"rm /tmp/ngck_ok1","pass"),("checker","rm /tmp/ngck_ok1","pass"),("ai-bunshin:checker","rm /tmp/ngck_ok1","pass"),
+                    ("checker","rm /tmp/ngck_notok","STOP"),(None,"rm /tmp/ngck_notok","STOP"),
+                    ("checker","kill 12345","pass"),(None,"kill 12345","pass"),("checker","kill 999","STOP"),
+                    (None,"git push","pass"),("ai-bunshin:maker","git push","pass"),("checker","git push","STOP"),("ai-bunshin:checker","git push","STOP"),
+                    (None,"gh pr create","pass"),("checker","gh pr create","STOP"),("ai-bunshin:checker","gh pr create","STOP")]:
+    ck_case("ng_allow："+cmd,"Bash",{"command":cmd},at,want)
+# 記録が無い本人のフォルダ：/tmp だけ書ける
+CKO2=ck_owner("b")
+ck_case("記録なし：置き場の外","Write",{"file_path":os.path.join(CKO2,"02_成果物","x","okiba","a.md")},"checker","STOP",own=CKO2)
+ck_case("記録なし：/tmp","Write",{"file_path":"/tmp/ngck_t460c.md"},"checker","pass",own=CKO2)
+# 今の判定は変わらない：checker でも保護している先・削除は、置き場の中でも止める
+CKO3=ck_owner("c",records=lambda own:[{"ts":_now,"path":own}])  # 本人のフォルダそのものを置き場にされても、今の保護は残る
+for tool,inp in [("Write",{"file_path":os.path.join(CKO3,".claude","settings.json")}),("Write",{"file_path":os.path.join(CKO3,"03_インプット","x.csv")}),
+                 ("Bash",{"command":"rm "+os.path.join(CKO3,"02_成果物","x","okiba","a.md")})]:
+    ck_case("今の保護は残る："+list(inp.values())[0].replace(CKO3,"<R>"),tool,inp,"checker","STOP",own=CKO3)
+# ng_log に agent_type つきで残る（通した書き込みも、止めたものも。自動実行の事後の守り）
+ck_run(CKO,"Write",{"file_path":CX("okiba","log1.md")},"ai-bunshin:checker")
+ck_run(CKO,"Write",{"file_path":CX("other","log2.md")},"ai-bunshin:checker")
+logl=[json.loads(x) for x in open(os.path.join(CKO,"00_タスク管理","data","ng_log.jsonl"),encoding="utf-8")]
+passed=[x for x in logl if x.get("label")=="確かめる人の書き込み（通した）" and x["target"].endswith("okiba/log1.md")]
+denied=[x for x in logl if x["target"].endswith("other/log2.md")]
+if not (passed and passed[-1].get("agent_type")=="ai-bunshin:checker"): fail+=1; print("CK ng_log に通した書き込みが agent_type つきで残らない")
+if not (denied and denied[-1].get("agent_type")=="ai-bunshin:checker" and "結果の置き場" in denied[-1]["label"]): fail+=1; print("CK ng_log に止めた書き込みが agent_type つきで残らない")
+if any("agent_type" in x for x in logl if x["target"].startswith("rm /tmp/ngck_notok") and x.get("tool")=="Bash" and False): pass
+# agent_type が無いときの deny の記録には agent_type を入れない（今の記録のまま）
+ck_run(CKO,"Bash",{"command":"rm /tmp/ngck_notok2"},None)
+logl=[json.loads(x) for x in open(os.path.join(CKO,"00_タスク管理","data","ng_log.jsonl"),encoding="utf-8")]
+if any("agent_type" in x for x in logl if x["target"]=="rm /tmp/ngck_notok2"): fail+=1; print("CK agent_type が無いのに ng_log に agent_type が入った")
 json.dump({},open(os.path.join(R,"設定","config.json"),"w"))
 print(f"失敗 {fail} 件"); sys.exit(1 if fail else 0)

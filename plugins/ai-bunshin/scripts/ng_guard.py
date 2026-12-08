@@ -79,6 +79,7 @@ import re
 import shlex
 import stat
 import sys
+import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -2461,8 +2462,10 @@ def deny(label, what, root, tool=None):
     try:
         if log is not None and log.parent.exists():
             with log.open("a", encoding="utf-8") as f:
-                f.write(json.dumps({"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "tool": tool,
-                                    "label": label, "target": what[:500]}, ensure_ascii=False) + "\n")
+                rec = {"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "tool": tool, "label": label, "target": what[:500]}
+                if isinstance(_SEEN.get("agent_type"), str) and _SEEN["agent_type"]:
+                    rec["agent_type"] = _SEEN["agent_type"]  # 部下の中の操作なら、どの部下か（T460 5章。自動実行の事後の守り）
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
         pass
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -2667,7 +2670,7 @@ def legacy_decision(payload, root_new):
         _set_flags(L)
 
 
-def judge(payload):
+def _judge_base(payload):
     """新しい判定（構造で読む）と、前の版の判定を重ねる。どちらかが止めれば止める（前の版は R1〜R4 の通す側を除く）。"""
     res = judge_new(payload)
     if res is not None and res[0] == "deny":
@@ -2677,6 +2680,155 @@ def judge(payload):
         label, what, log_root = old
         return "deny", label, what, log_root
     return res
+
+
+# ---- 確かめる人（checker）の縛り（T460 設計 v9 の5章・D20）----
+# agent_type が checker か …:checker のときだけ、いまの判定のあとに次を足す。agent_type が無い・知らない値は今のまま（何も足さない）。
+# ① 書き込みの先（Edit・Write・MultiEdit・NotebookEdit と Bash の書き込み）が、「00_タスク管理/data/checker_paths.jsonl の
+#    6時間以内の行のパスの和」と一時の場所（/tmp・$TMPDIR）の外なら止める。記録は scripts/skill_guard.py（Agent への PreToolUse）が足す
+# ② 本人の許可する例外（ng_allow）は、削除・プロセスの停止の形だけ当てる（R12）。push・マージ・migrate などは当てない
+# ③ 通した書き込みの先は、agent_type つきで ng_log.jsonl に残す（自動実行では指紋が取れないので、指揮官がこれを見る）
+CHECKER_PATHS_REL = ("00_タスク管理", "data", "checker_paths.jsonl")
+CHECKER_RECENT_SEC = 6 * 3600  # skill_guard.py と同じ
+CHECKER_LABEL = "確かめる人（checker）の書き込み先が、指示書の「結果の置き場」と一時の場所（/tmp）の外"
+CHECKER_UNREADABLE_LABEL = "確かめる人（checker）のコマンドが読み切れない（書き込みの先を確かめられない）"
+CHECKER_ALLOW_LABELS = ("削除", "プロセスの停止")  # ng_allow を当ててよい形（R12）。完全一致（「削除・書き換え（git）」＝git push などは含めない）
+CHECKER_ALLOW_PREFIXES = ("スクリプト経由の削除",)
+NULL_SINKS = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty")
+
+
+def is_checker(agent_type):
+    return isinstance(agent_type, str) and (agent_type == "checker" or agent_type.endswith(":checker"))
+
+
+def _real_nfc(p):
+    try:
+        return nfc(fast_realpath(fast_abspath(p)))
+    except (OSError, ValueError):
+        return nfc(os.path.realpath(p))
+
+
+def checker_roots(root, now=None):
+    """checker が書いてよい場所（実体のパス）：記録の6時間以内の行のパスの和と、/tmp・$TMPDIR。"""
+    now = time.time() if now is None else now
+    out = {_real_nfc("/tmp")}
+    tmp = os.environ.get("TMPDIR")
+    if tmp:
+        out.add(_real_nfc(tmp))
+    try:
+        import tempfile
+        out.add(_real_nfc(tempfile.gettempdir()))
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(str(root), *CHECKER_PATHS_REL), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                    ts, path = float(rec["ts"]), rec["path"]
+                except (ValueError, KeyError, TypeError):
+                    continue  # 読めない行は無かったことにする（許す側を広げない）
+                if isinstance(path, str) and os.path.isabs(path) and 0 <= now - ts <= CHECKER_RECENT_SEC:
+                    out.add(_real_nfc(path))
+    except OSError:
+        pass
+    return out
+
+
+def _inplace_files(args):
+    """sed -i・perl -i・ruby -i の書き換える相手のファイル（スクリプトの文字列は除く。write_targets はスクリプトも先に数えるので、
+    checker の縛りでは、台本を sed -i で直す普通の使い方が止まってしまう）。"""
+    files, skip, from_opt = [], False, False
+    for x in args:
+        if skip:
+            skip = False
+            continue
+        if x in ("-e", "-f", "--expression", "--file"):
+            from_opt, skip = True, True
+        elif x.startswith("-") and x != "-":
+            if re.match(r"^-[A-Za-z]*[ef]$", x):  # -ne・-pe など、最後が e・f のまとまり：次の語がスクリプト
+                from_opt, skip = True, True
+        elif x:
+            files.append(x)
+    return files if from_opt else files[1:]
+
+
+def checker_write_targets(payload, root):
+    """書き込む先（実体のパス）のリスト。(先のリスト, 読み切れなかったか)。"""
+    tool = payload.get("tool_name", "")
+    inp = payload.get("tool_input") or {}
+    if tool in WRITE_TOOLS:
+        path = inp.get("file_path") or inp.get("notebook_path") or ""
+        if not path:
+            return [], False
+        base = base_cwd(payload, root)
+        return [_real_nfc(f) for f in path_forms(path, base)], False
+    if tool != "Bash":
+        return [], False
+    full = inp.get("command", "")
+    if not isinstance(full, str):
+        return [], False
+    flat = normalize(full)
+    an = analyze(flat, base_cwd(payload, root))
+    if an.unreadable or an.too_long:
+        return [], bool(WRITE_WORDS.search(flat))
+    out = []
+    for p in an.parts:
+        items = write_targets(p)
+        if p.cmd in ("sed", "perl", "ruby") and any(re.match(r"^-[A-Za-z]*i", x) or x.startswith("--in-place") for x in p.args):
+            items = [(t, p.cwd) for t in _inplace_files(p.args)] + [(t, p.cwd) for t in p.redirs]
+        for text, base in items:
+            for w in word_texts(text):
+                if w in NULL_SINKS or re.fullmatch(r"/dev/fd/\d+", w):
+                    continue
+                for f in to_paths(w, base):
+                    out.append(_real_nfc(f))
+    return out, False
+
+
+def log_checker_write(root, tool, targets, agent_type):
+    log = Path(root) / "00_タスク管理" / "data" / "ng_log.jsonl"
+    if DRY_RUN or not log.parent.exists():
+        return
+    try:
+        with log.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "tool": tool, "label": "確かめる人の書き込み（通した）",
+                                "target": " ".join(sorted(set(targets)))[:500], "agent_type": agent_type}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def checker_overlay(payload, res):
+    """res（いまの判定）に checker の縛りを重ねる。checker でなければ res のまま。"""
+    at = payload.get("agent_type")
+    if not is_checker(at):
+        return res
+    if res is not None and res[0] == "deny":
+        return res
+    root = _SEEN["root"] if _SEEN["root"] != "unset" else None
+    if root is None:
+        root = project_dir(payload)
+    if root is None:
+        return res  # 本人のフォルダの外：結果の置き場の記録が無いので、今のまま
+    if res is not None and res[0] == "allow" and res[1] not in CHECKER_ALLOW_LABELS and not res[1].startswith(CHECKER_ALLOW_PREFIXES):
+        return "deny", res[1], res[2], res[3]  # 許可する例外は、削除・プロセスの停止の形だけ（R12）
+    targets, unreadable = checker_write_targets(payload, root)
+    tool = payload.get("tool_name")
+    if unreadable:
+        return "deny", CHECKER_UNREADABLE_LABEL, str((payload.get("tool_input") or {}).get("command", ""))[:200], root
+    if not targets:
+        return res
+    ok = checker_roots(root)
+    for t in targets:
+        if not any(is_under(t, r) for r in ok):
+            return "deny", CHECKER_LABEL, t, root
+    log_checker_write(root, tool, targets, at)
+    return res
+
+
+def judge(payload):
+    """判定（_judge_base）に、確かめる人（checker）の縛りを重ねる。agent_type が無い・checker でないときは _judge_base のまま。"""
+    return checker_overlay(payload, _judge_base(payload))
 
 
 _SEEN = {"root": "unset"}  # judge が見つけた本人のフォルダ（締め切りを超えたときに使う）
@@ -2740,11 +2892,13 @@ def decide(payload_text, deadline=None):
     """入力の文字列から判定する。締め切り（DEADLINE_SEC）と、思わぬ例外の受け皿つき。
     (deny するか, ラベル, 対象, ログを書く本人のフォルダ, ツール名, 例外の受け皿を通ったか)"""
     payload = None
+    _SEEN["agent_type"] = None
     _arm(deadline_seconds(deadline))
     try:
         payload = json.loads(payload_text)
         if not isinstance(payload, dict):
             raise ValueError("payload is not an object")
+        _SEEN["agent_type"] = payload.get("agent_type")
         res = judge(payload)
         _disarm()
         if res is None:

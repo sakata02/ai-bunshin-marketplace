@@ -19,7 +19,8 @@
     {"id": "S13-user-skills",   "base": "user_home",   "path": ".claude/skills",       "kind": "dir",  "why": "S13 自動で読み込まれる"},
     {"id": "S13-user-agents",   "base": "user_home",   "path": ".claude/agents",       "kind": "dir",  "why": "S13 自動で読み込まれる"},
     {"id": "S13-user-commands", "base": "user_home",   "path": ".claude/commands",     "kind": "dir",  "why": "S13 自動で読み込まれる"},
-    {"id": "S13-user-projects", "base": "user_home",   "path": ".claude/projects",     "kind": "dir",  "why": "T201 自動記憶（projects/*/memory/）と会話の記録の置き場。囲いの中の Python から書けないように（Claude Code 本体は囲いの外で書く。環境変数 CLAUDE_CONFIG_DIR があればその projects も sandbox_settings.py が足す）"}
+    {"id": "S13-user-projects", "base": "user_home",   "path": ".claude/projects",     "kind": "dir",  "why": "T201 自動記憶（projects/*/memory/）と会話の記録の置き場。囲いの中の Python から書けないように（Claude Code 本体は囲いの外で書く。環境変数 CLAUDE_CONFIG_DIR があればその projects も sandbox_settings.py が足す）"},
+    {"id": "T460-checker-paths", "base": "home",     "path": "00_タスク管理/data/checker_paths.jsonl", "kind": "file", "why": "T460 D20 確かめる人が書いてよい場所の記録。足すのは部下を呼ぶ前の hook（skill_guard.py。囲いの外）だけ。囲いの中から書けると、確かめる人が自分の書ける場所を広げられる"}
   ],
   "marketplaces": {
     "file": ".claude/plugins/known_marketplaces.json",
