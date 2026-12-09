@@ -1998,7 +1998,7 @@ def t2_sprint_has_the_procedure_for_every_stop_pattern():
 
 @case
 def t3_dev_has_stop_rules_and_the_replace_procedure():
-    for key in ("同じ失敗が2回続いたら3周目に入らず", "目安の時間を決めて指示書の頭に書き", "背景のタイマーを1つだけ", "部下は部下を呼ばない",
+    for key in ("同じ失敗が2回続いたら3周目に入らず", "目安の時間を決めて指示書の頭の6行のあとに書き", "背景のタイマーを1つだけ", "部下は部下を呼ばない",
                 "動いている仕組みを直すとき", "一度に置き換える", ".bak", "mv", "本人用の戻しのコマンド", "date", "マーケットプレイスの元か",
                 "--explain \"date\"", "--explain \"rm x\""):
         assert key in DEV, key
