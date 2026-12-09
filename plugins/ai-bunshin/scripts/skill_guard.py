@@ -13,8 +13,9 @@
   止めるときは終了コード 2 と、足りないものを1文で標準エラーに出す。
 - SubagentStop は見ない（2026-12-09 の実物の試しで、警告の systemMessage が指揮官に届かなかったため外した。⑤は checker の突き合わせだけ）。
   hooks.json にも入れない。入ってきても何もしない。
-- 指示書を読むのは「頭の行」だけ：先頭の空行を飛ばして、次の空行か「##」の行の前まで。差し戻しの指摘を本文に貼っても、
-  引用の中の「種別：」「タスク：」を読まない。頭の行に「タスク：T0XX」が要る（種別が作業・確かめのとき。無ければ止める）。
+- 指示書を読むのは「頭の行」だけ：先頭の空行と見出し（#）の行を飛ばし、そのあと、6つの名前（タスク・種別・type・読むスキル・作業場所・結果の置き場）で
+  始まる行が続く間。名前で始まらない行・空行・見出しで頭は終わる。差し戻しの指摘を本文に貼っても（空行を挟まなくても）、
+  引用（> …）の中の「種別：」「タスク：」を読まない。頭の行に「タスク：T0XX」が要る（種別が作業・確かめのとき。無ければ止める）。
 
 この hook が壊れたとき（思わぬ例外）は、止めずに通す（標準エラーに理由を書いて終了コード 1）。
 読み忘れの守りであって、安全の最後の砦は ng_guard.py（checker の書き込み先の縛り）だから。
@@ -87,7 +88,7 @@ def find_root(payload=None):
 # ---- 指示書の読み取り ----
 
 def _field_re(name):
-    return re.compile(r"^([ \t>*#\-・]*\**)[ \t]*" + re.escape(name) + r"[ \t]*\**[ \t]*[:：][ \t]*(.*?)[ \t]*$", re.M)
+    return re.compile(r"^([ \t>*#\-・`]*\**)[ \t]*" + re.escape(name) + r"[ \t]*\**[ \t]*[:：][ \t]*(.*?)[ \t]*$", re.M)
 
 
 def field(prompt, name):
@@ -138,13 +139,20 @@ def parse_kind(value):
     return strip_paren(value).strip().strip("*`「」").strip()
 
 
+HEAD_NAMES = ("タスク", "種別", "type", "読むスキル", "作業場所", "結果の置き場")
+_HEAD_LINE_RE = re.compile(r"^[ \t]*(?:[-*・][ \t]*)?\**`?[ \t]*(?:" + "|".join(HEAD_NAMES) + r")[ \t]*\**[ \t]*[:：]", re.I)
+
+
 def head_lines(prompt):
-    """指示書の頭の行：先頭の空行を飛ばし、次の空行か「#」の見出し行の前まで。"""
+    """指示書の頭の行：先頭の空行と「#」の見出し行を飛ばし、そのあと、6つの名前（タスク・種別・type・読むスキル・作業場所・結果の置き場）で
+    始まる行が続く間だけ。名前で始まらない行・空行・見出しで頭は終わる（「> 種別：…」の引用も頭ではない）。"""
     out = []
     for ln in prompt.splitlines():
-        if not out and not ln.strip():
+        blank = not ln.strip()
+        heading = bool(re.match(r"^\s*#{1,6}\s", ln))
+        if not out and (blank or heading):
             continue
-        if not ln.strip() or re.match(r"^\s*#{1,6}\s", ln):
+        if blank or heading or not _HEAD_LINE_RE.match(ln):
             break
         out.append(ln)
     return "\n".join(out)
@@ -311,18 +319,21 @@ def judge_call(payload):
     if root is None:
         return None, None  # 本人のフォルダの外（タスクの欄を照らせない）
     head = head_lines(prompt)
+    if not head:
+        return ("指示書の頭の行（タスク・種別・type・読むスキル・作業場所・結果の置き場）が読めません。"
+                "指示書は頭の6行から始めてください（見出し・前提・前回の指摘は6行のあと）"), None
     if field_count(head, "種別") >= 2:
         return "指示書の頭の行に「種別」の行が2つ以上あります。1つにしてください", None
     kind = parse_kind(field(head, "種別"))
     if kind is None:
-        return "指示書の頭の行に「種別：作業（または 確かめ・見積もり・会議・振り返り・調べもの）」の行がありません（頭の行＝最初の空行か ## の行まで）", None
+        return "指示書の頭の行に「種別：作業（または 確かめ・見積もり・会議・振り返り・調べもの）」の行がありません（頭の行＝先頭から続く 名前：値 の行。見出し・前提は6行のあと）", None
     if kind in PASS_KINDS:
         return None, None
     if kind not in WORK_KINDS:
         return f"指示書の「種別」が「{kind}」です。作業・確かめ・見積もり・会議・振り返り・調べもの のどれかで書いてください", None
     nums = task_numbers(head)
     if not nums:
-        return "指示書の頭の行に タスク：T0XX を書いてください（タスクの「読むスキル」の欄と照らすため。頭の行＝最初の空行か ## の行まで）", None
+        return "指示書の頭の行に タスク：T0XX を書いてください（タスクの「読むスキル」の欄と照らすため。頭の行＝先頭から続く 名前：値 の行。見出し・前提は6行のあと）", None
     tid = "T" + nums[0]
     task = load_task(root, tid)
     if task is None:

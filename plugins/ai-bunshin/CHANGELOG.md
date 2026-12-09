@@ -11,8 +11,8 @@
 - **足したこと**：
   - 部下の定義 `agents/maker.md`・`agents/checker.md`
   - 共通のスキル `skills/base-*` の4つ（`base-common`・`base-maker`・`base-checker`・`base-meeting`）と、業務のスキル `skills/work-*` の8つ（`work-article`・`work-data`・`work-design`・`work-dev`・`work-doc`・`work-proofread`・`work-training`・`work-ui-test`）。部下は指示書の「読むスキル」に書かれたものを起動時に読む
-  - `scripts/hooks/skill_guard.py`：Agent を呼ぶ直前（PreToolUse）に、指示書の頭の6行を見て、無ければ止める
-  - `ng_guard.py` の checker の分岐：書いてよいのは、指示書の「結果の置き場」と一時の場所（`/tmp/**`・`$TMPDIR/**`）だけ。git は読むだけ。変数で行き先を読めない書き込みは止める
+  - `scripts/skill_guard.py`：Agent を呼ぶ直前（PreToolUse。`hooks/hooks.json` に登録）に、指示書の頭の6行を見て、無ければ止める。頭の6行は、先頭の空行と見出しを飛ばしたあと、6つの名前の行（行頭の `-`・`*`・`**`・バッククォートは可）が続く間だけ。前提・前回の指摘は6行のあと（指摘は空行を1つ入れ、`## 前回の指摘` の下に貼る）
+  - `ng_guard.py` の checker の分岐：書いてよいのは、指示書の「結果の置き場」と一時の場所（`/tmp/**`・`$TMPDIR/**`）だけ。git は読むだけ（`/tmp` の作業用コピーの中だけは何でもよい）。変数で行き先を読めない書き込みは止める
   - `00_タスク管理/data/checker_paths.jsonl`：checker に許した置き場の記録（控えに入れない）
   - tasks.json の `skills` 欄（そのタスクで部下が読む業務のスキル）
 - **書き換えたもの**：
@@ -20,6 +20,7 @@
   - `skills/`（`daily-plan`・`daily-do`・`daily-review`・`sprint`・`dev`・`intake`・`setup`）
   - `templates/`
   - `scripts/update_dashboard.py`（assignee・reviewer の読み替え、警告、チームの数え方、やめる候補）
+  - `hooks/hooks.json`（skill_guard の登録）・`scripts/protected_paths.json`（checker が結果を置けない場所の一覧）
 - **わざと変えた点**：
   - 「部下の追加の提案」→「**業務のスキルを足す提案**」にした（設計 D19）
   - Try の出口に `agents/` を使わない（rules・skills だけ。設計 D11）
@@ -31,6 +32,7 @@
   - 設計は部下D が6回確かめた（1〜5回目は条件付き合格のたびに直し、6回目で高0件）。実装は部下D が A・B・C の3回確かめ、直しの再確認で合格。試し（7章の0）も部下D が確かめた
   - 試し：過去の仕事の再生10件で、hook が誤って止めた件は0。実物の `claude -p` では①②③⑤は○、④（部下の返事の警告が指揮官に届くか）は×で、その hook（SubagentStop）は外した。読んだスキルの確かめは checker の突き合わせだけにした
   - テスト：`tests/` の33本を1本ずつ流して失敗0
+  - 切り替え前の直し（部下D の最後の確かめ）：頭の6行の読み方を hook と型の文で同じ1つにした（見出しは飛ばす・前提と前回の指摘は6行のあと・空行なしで貼った引用は頭に入れない）。`tests/test_skill_guard.py` に3本足した
   - 本文に決定の番号（K01・R03・S10 のような印）と「移した行」の節を出さない（`tests/test_display_skills.py` の t4）
 
 ## 1.0.0-beta.14 — 2026-12-07（タスクの番号をスクリプトが出す：重なりを生まれなくする）

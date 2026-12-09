@@ -52,7 +52,7 @@ os.makedirs(WORK, exist_ok=True)
 
 
 def prompt(kind="作業", tid="T101", skills="開発", place=None, work=None, extra=""):
-    lines = [f"{tid} の依頼", f"タスク：{tid}", f"種別：{kind}" if kind is not None else "", f"type：開発", f"読むスキル：{skills}" if skills is not None else ""]
+    lines = [f"タスク：{tid}", f"種別：{kind}" if kind is not None else "", f"type：開発", f"読むスキル：{skills}" if skills is not None else ""]
     lines.append(f"作業場所：{work if work is not None else WORK}")
     if place is not None:
         lines.append(f"結果の置き場：{place}")
@@ -122,7 +122,7 @@ def test_b05_estimate_meeting_review_research_pass():
     for kind in ("見積もり", "会議", "振り返り", "調べもの"):
         assert maker(prompt(kind=kind, skills=None))[0] == 0, kind
         assert checker(prompt(kind=kind, skills=None))[0] == 0, kind  # 置き場の行が無くても通す
-    assert maker("T101 の見積もり\n種別：見積もり")[0] == 0
+    assert maker("種別：見積もり\n\nT101 の見積もり")[0] == 0
 
 
 def test_b06_unknown_kind_stops():
@@ -201,7 +201,7 @@ def test_b13_task_not_found_or_no_number_stops():
 
 
 def test_b13b_only_head_lines_are_read():
-    """試しの指摘2・3：頭の行（最初の空行か ## の行まで）だけを読む。差し戻しの指摘を貼っても、引用の中の種別・タスクを読まない"""
+    """試しの指摘2・3：頭の行（6つの名前の行が続く間）だけを読む。差し戻しの指摘を貼っても、引用の中の種別・タスクを読まない"""
     pasted = "\n\n## 部下D の指摘（貼り付け）\n> 種別：作業\n> タスク：T104\n> 読むスキル：データ集計\n\n種別：確かめ\nタスク：T104\n"
     assert maker(prompt(tid="T101", skills="開発") + pasted)[0] == 0  # T101 の欄で照らす・種別は2つと数えない
     assert maker(prompt(tid="T101", skills="データ集計") + pasted)[0] == 2  # 本文の読むスキルは使わない
@@ -209,8 +209,44 @@ def test_b13b_only_head_lines_are_read():
     assert maker("\n\n" + prompt(tid="T101", skills="開発"))[0] == 0
     pr = prompt(tid="T101", skills="開発").replace("種別：作業\n", "## 前提\n種別：作業\n")  # 種別が見出しのあと（本文）にある
     assert maker(pr)[0] == 2
-    # 先の T 番号（前提）が頭の行にあっても、「タスク：」の行の番号を使う
-    assert maker("前提：T104 の集計が済んでいる\n" + prompt(tid="T101", skills="開発"))[0] == 0
+    # 前提は6行のあと（空行を挟む）。T 番号が前提にあっても、「タスク：」の行の番号を使う
+    assert maker(prompt(tid="T101", skills="開発") + "\n\n前提：T104 の集計が済んでいる")[0] == 0
+
+
+def test_b13c_pasted_review_without_blank_line_passes():
+    """最後の確かめの指摘1：6行のすぐ下に空行なしで指摘（> 種別：… を含む）を貼っても、引用は頭ではない"""
+    quoted = "\n> 種別：作業\n> タスク：T104\n> 読むスキル：データ集計\n> 結果の置き場：/x"
+    assert maker(prompt(tid="T101", skills="開発") + quoted)[0] == 0
+    assert maker(prompt(tid="T101", skills="データ集計") + quoted)[0] == 2  # 引用の読むスキルは使わない
+    assert checker(prompt(kind="確かめ", place="なし（返事だけ）") + quoted)[0] == 0
+    # 空行を1つ入れて ## 前回の指摘 の見出しの下に貼る形（決めた型）も通る
+    assert maker(prompt(tid="T101", skills="開発") + "\n\n## 前回の指摘\n1. [中] 種別：作業 の行が…" + quoted)[0] == 0
+
+
+def test_b13d_leading_heading_is_skipped_but_premise_first_stops():
+    """最後の確かめの指摘2：先頭の見出し行は飛ばす。前提が6行より先だと頭が空になり、止まり理由に「6行から始めて」が出る"""
+    assert maker("### T101\n" + prompt(tid="T101", skills="開発"))[0] == 0
+    assert maker("\n\n# 指示書\n\n" + prompt(tid="T101", skills="開発"))[0] == 0
+    # 前提が6行のあと（空行を挟む）なら通る
+    assert maker(prompt(tid="T101", skills="開発") + "\n\n## 前提\n- 道具：確認済み")[0] == 0
+    # 前提が先だと止まる。理由の文に「頭の6行から始めてください」が出る
+    for pr in ("前提：T101 の続き\n" + prompt(tid="T101", skills="開発"), "## 前提\n- 道具\n" + prompt(tid="T101", skills="開発"),
+               "T101 の依頼\n" + prompt(tid="T101", skills="開発")):
+        for fn in (maker, checker):
+            rc, err = fn(pr)
+            assert rc == 2 and "指示書は頭の6行から始めてください（見出し・前提・前回の指摘は6行のあと）" in err, (pr, err)
+    # 6行の途中に前提が挟まる → そこで頭が終わる（タスクの行だけが頭）→ 種別が無いので止まる
+    rc, err = maker("タスク：T101\n前提：x\n種別：作業\n読むスキル：開発")
+    assert rc == 2 and "種別" in err, err
+
+
+def test_b13e_decorated_and_backtick_lines_pass():
+    """最後の確かめの指摘7③：行頭の - * ** とバッククォートで囲んだ行、半角・全角のコロンも読む"""
+    pr = "\n".join(["`タスク：T101`", "`種別：作業`", "`type：開発`", "`読むスキル：開発`", f"`作業場所：{WORK}`"])
+    assert maker(pr)[0] == 0
+    pr = "\n".join(["- タスク:T101", "* 種別: 作業", "**type**：開発", "- **読むスキル**：開発", f"作業場所：{WORK}"])
+    assert maker(pr)[0] == 0
+    assert maker(pr.replace("開発\n- **読むスキル**：開発", "開発\n- **読むスキル**：データ集計"))[0] == 2  # 飾っても欄と照らす
 
 
 def test_b14_outside_owner_folder_passes():
@@ -276,7 +312,7 @@ def test_b21_passing_place_is_recorded():
     rs = records()
     assert len(rs) == n + 1
     r = rs[-1]
-    assert r["path"] == f and t0 - 2 <= r["ts"] <= time.time() + 2 and r["head"].startswith("T101"), r
+    assert r["path"] == f and t0 - 2 <= r["ts"] <= time.time() + 2 and r["head"].startswith("タスク：T101"), r
     assert "at" in r
     # maker は記録しない
     assert maker(prompt()) and len(records()) == n + 1
@@ -312,7 +348,7 @@ def test_b24_outside_owner_place_only_in_work_or_tmp():
 
 def test_b25_no_work_place_line_is_treated_as_none():
     """作業場所の行が無い・なし のとき、作業場所そのものの縛りだけ働かない（ほかの縛りは同じ）"""
-    pr = "T101\nタスク：T101\n種別：確かめ\n読むスキル：開発\n結果の置き場：" + os.path.join(WORK, "a.md")
+    pr = "タスク：T101\n種別：確かめ\n読むスキル：開発\n結果の置き場：" + os.path.join(WORK, "a.md")
     assert checker(pr)[0] == 0
     assert checker(prompt(kind="確かめ", work="なし", place=os.path.join(OWNER, "設定", "a")))[0] == 2
 
