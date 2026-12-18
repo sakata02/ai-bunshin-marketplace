@@ -1,5 +1,20 @@
 # CHANGELOG（ai-bunshin）
 
+## 1.0.0-beta.16 — 2026-12-18（指揮官が intake を読まずにタスクを足したとき、注意を1回出す）
+
+**更新のあと**：何もしなければ今までどおり（止めない・出すのは注意の1〜2文だけ）。開いている会話は、開き直すまで前のまま。本人のフォルダには `00_タスク管理/data/skill_nudge.json`（session ごとの控え。新しい順に20件）が増える。控えに入れたくなければ `.gitignore` に1行足す（本人の作業。AI は足さない）
+
+- **きっかけ**：共通ルールは「依頼は `/ai-bunshin:intake` の手順で登録」と書くが、指揮官は会話でスキルを呼ばずに手で進めがちだった（2026-12-18 の T528・T529 の登録は intake を呼んでいない）。部下は `skill_guard.py` が止めるが、指揮官を見る仕組みが無かった。坂田さん「OK直しておくか」＋選択「見張りで注意」。**ルールは増やさず、止めず、注意だけ**
+- **足したこと**：
+  - `scripts/skill_nudge.py`：①SessionStart（`--session`）で、その会話の tasks.json の ID の集合を session ごとに控える（resume・compact で控えがあれば上書きしない）。②PostToolUse（matcher `Bash|Write|Edit|MultiEdit`）で、その呼び出しが tasks.json を触ったときだけ（Write・Edit・MultiEdit は `file_path`、Bash は command に `tasks.json` の文字、または tasks.json の mtime が控えより新しいとき）ID の増えを見る。増えていて、その session でまだ注意しておらず、transcript に intake を呼んだ跡（`Skill` の tool_use か `<command-name>`）が無いときだけ、additionalContext で「タスクが増えました（この会話が足したとは限りません）…intake を読んでください（止めはしません）」を1回出す。判定のあとは控えの ID と mtime を今の値に直す
+  - transcript は1行ずつ JSON として読み、api-request-blob・tool_result・isSidechain の行は見ない（部分一致で「呼んだ」と誤判定しないため）。読めない・時間切れ（8秒）は黙る
+  - `hooks/hooks.json`：PostToolUse に1つ（今の `update_dashboard.py --hook` の後ろ）、SessionStart に1つ。Agent の PreToolUse は増やしていない
+  - `tests/test_skill_nudge.py`（28本）。`tests/test_run_py.py` の hook の数（5→7）と呼ぶスクリプトの一覧を直した
+- **黙る場面**（出力も書き込みも無し・終了コード 0）：自動実行（`AI_BUNSHIN_AUTO_RUN` が空でない）／壊れた入力／部下の呼び出し（入力に `agent_id`）／session_id が英数字とハイフン以外／本人のフォルダが見つからない／tasks.json・控えが壊れている／transcript が読めない
+- **変えていないもの**：`skill_guard.py`・`ng_guard.py`（差分0件）。止める・通すの動きはそのまま
+- **次にやること（入口B）**：開発のタスクの部下（maker・checker）を呼ぶとき、その会話で `ai-bunshin:dev` を読んでいなければ注意を出す。今回は入れなかった。PreToolUse（Agent）の additionalContext が指揮官に届くかを実物で確かめられていない（確かめるには動いている hooks.json に試しを入れる必要がある）。次のタスクで、先に届くかを試してから入れる。届かなければ `skill_guard.py` の「通す」分岐の出力に足す案（動きは変えず出力だけ増える）を坂田さんに諮る。入れるとき `tests/test_skill_guard.py` の B31 は同じ Agent の group の2つ目として通す
+- **確かめ**：設計は確かめる人が1回確かめた（不合格の中7件を設計 v2 に入れた）。実装の確かめはこのあと別の確かめる人が行う
+
 ## 1.0.0-beta.15 — 2026-12-09（部下を作る人・確かめる人の2人にし、業務はスキルで足す）
 
 **更新のあと**：

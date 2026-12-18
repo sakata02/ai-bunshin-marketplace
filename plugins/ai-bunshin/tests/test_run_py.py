@@ -110,8 +110,8 @@ def j(r):
 # --- 0. hooks.json の実物 ---
 hooks = json.load(open(HOOKS, encoding="utf-8"))
 cmds = [h["command"] for ev in hooks["hooks"].values() for g in ev for h in g["hooks"]]
-check("hooks.json：command が5つ（会話の索引の更新を足した：T264。部下を呼ぶ前の hook を足した：T460。返却の SubagentStop は警告が届かず外した）", len(cmds) == 5, cmds)
-check("hooks.json：5つとも run_py.sh 経由（bash \"${CLAUDE_PLUGIN_ROOT}/scripts/run_py.sh\" …）",
+check("hooks.json：command が7つ（会話の索引の更新を足した：T264。部下を呼ぶ前の hook を足した：T460。返却の SubagentStop は警告が届かず外した。指揮官への注意 skill_nudge を2つ足した：T529）", len(cmds) == 7, cmds)
+check("hooks.json：7つとも run_py.sh 経由（bash \"${CLAUDE_PLUGIN_ROOT}/scripts/run_py.sh\" …）",
       all(c.startswith('bash "${CLAUDE_PLUGIN_ROOT}/scripts/run_py.sh" "${CLAUDE_PLUGIN_ROOT}/scripts/') for c in cmds), cmds)
 check("hooks.json：名前だけで選ぶ形（command -v python3）が残っていない", not any("command -v" in c for c in cmds), cmds)
 def _called(c):
@@ -119,8 +119,8 @@ def _called(c):
     return (m.group(1) + (" " + m.group(2) if m.group(2) else "")) if m else c
 
 
-check("hooks.json：呼ぶスクリプトは update_dashboard.py ×2（--hook・--session）・ng_guard.py（引数なし）・conversation_index.py（update --quiet）・skill_guard.py（Agent の PreToolUse。引数なし）",
-      sorted(_called(c) for c in cmds) == sorted(["update_dashboard.py --hook", "update_dashboard.py --session", "ng_guard.py", "conversation_index.py update --quiet", "skill_guard.py"]), cmds)
+check("hooks.json：呼ぶスクリプトは update_dashboard.py ×2（--hook・--session）・ng_guard.py（引数なし）・conversation_index.py（update --quiet）・skill_guard.py（Agent の PreToolUse。引数なし）・skill_nudge.py ×2（PostToolUse は引数なし・SessionStart は --session）",
+      sorted(_called(c) for c in cmds) == sorted(["update_dashboard.py --hook", "update_dashboard.py --session", "ng_guard.py", "conversation_index.py update --quiet", "skill_guard.py", "skill_nudge.py", "skill_nudge.py --session"]), cmds)
 
 # --- 1. python3 が偽物（動かない）→ 次の候補へ ---
 for kind in ("broken", "broken0"):
