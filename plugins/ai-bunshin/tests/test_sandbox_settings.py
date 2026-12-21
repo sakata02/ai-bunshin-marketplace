@@ -706,7 +706,7 @@ def test_paths_json_shape():
     ids = {e["id"] for e in spec["entries"]}
     want = {"A-settings", "A-claude-md", "A-claude-local-md", "A-ai-bunshin-dir", "B-input", "C-claude", "C-git",
             "D-plugin-cache", "D-plugin-source", "S04-scripts", "S23-canary-guard", "S13-launchagents", "S13-user-settings", "S13-user-claude-md",
-            "S13-user-skills", "S13-user-agents", "S13-user-commands", "S13-user-projects"}
+            "S13-user-skills", "S13-user-agents", "S13-user-commands", "S13-user-projects", "T460-checker-paths"}
     check(ids == want, "一覧の id が決定どおり：差 %s" % (ids ^ want))
     check(spec["add_dir_git"] == [{"path": ".git", "kind": "git"}], "S17 add_dir_git は .git を丸ごと（kind=git）")
     cg = [e for e in spec["entries"] if e["id"] == "C-git"]

@@ -70,7 +70,10 @@ BASH_RULES = [
     ("インストール", B + r"(?:brew|pip3?|npm|pnpm|yarn|gem)\s+(?:install|i|ci|add|uninstall|remove|publish)(?=$|[\s;&|)`'\"])"),
     ("インストール", r"\bpython3?\s+-m\s+pip\s+(?:install|uninstall)\b"),
     ("外部送信", cmd(r"curl|wget|scp|sftp|rsync|ssh|nc|ncat|telnet|ftp|mail|sendmail|mutt|swaks")),
-    ("外部送信・公開", B + r"gh\s+(?:pr|issue|release|gist|api|repo)\b"),
+    ("外部送信・公開", B + r"gh\s+(?:release|gist|api|repo)\b"),
+    # T432：gh pr・gh issue は、読むだけの道（一覧と中身を見る）だけ通す。ng_guard.py の同じ規則と同じ中身
+    ("外部送信・公開", B + r"gh\s+pr\b(?![ \t]+(?:list|view|diff|checks|status)" + E + ")"),
+    ("外部送信・公開", B + r"gh\s+issue\b(?![ \t]+(?:list|view|status)" + E + ")"),
     ("外部送信", B + r"open\b[^\n;&|]*(?:mailto:|https?://|-a\s+[\"']?Mail\b)"),
     ("シェルへの受け渡し", r"\|\s*(?:(?:/[\w.-]+)+/)?(?:ba|z)?sh(?=$|[\s;&|)])"),
     ("シェルへの受け渡し", r"\$\(\s*(?:echo|printf)\s+[\"']?(?:rm|kill|curl|sudo)\b"),

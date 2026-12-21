@@ -1982,7 +1982,7 @@ def t1_commander_has_the_three_short_rules_and_stays_small():
                 "今どこ？止まってない？", "目安の1/4（最短5分）", "TaskStop", "同じ失敗が2回続いたら3周目に入らない",
                 "見張りが壊れて Bash が全部止まったら", "Read しか使えない", "`! …` の1行を頼む"):
         assert key in COMMANDER, key
-    assert len(COMMANDER.encode("utf-8")) < 33000, len(COMMANDER.encode("utf-8"))   # T264：32000 → 33000（会話の索引の案内を足した）
+    assert len(COMMANDER.encode("utf-8")) < 35000, len(COMMANDER.encode("utf-8"))   # T264：32000 → 33000（会話の索引の案内を足した）。T460：33000 → 35000（指示書の頭の5行と、表の読むスキルの既定が増えた。test_rules_split.py の a7 と同じ上限）
 
 
 @case
@@ -1998,7 +1998,7 @@ def t2_sprint_has_the_procedure_for_every_stop_pattern():
 
 @case
 def t3_dev_has_stop_rules_and_the_replace_procedure():
-    for key in ("同じ失敗が2回続いたら3周目に入らず", "目安の時間を決めて指示書の頭に書き", "背景のタイマーを1つだけ", "部下は部下を呼ばない",
+    for key in ("同じ失敗が2回続いたら3周目に入らず", "目安の時間を決めて指示書の頭の6行のあとに書き", "背景のタイマーを1つだけ", "部下は部下を呼ばない",
                 "動いている仕組みを直すとき", "一度に置き換える", ".bak", "mv", "本人用の戻しのコマンド", "date", "マーケットプレイスの元か",
                 "--explain \"date\"", "--explain \"rm x\""):
         assert key in DEV, key

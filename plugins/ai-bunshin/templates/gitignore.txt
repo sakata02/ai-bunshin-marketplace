@@ -23,6 +23,10 @@ __pycache__/
 # 自動実行のロック（毎日変わる）
 scripts/auto/.lock
 00_タスク管理/data/tasks.json.bak_*
+# タスクの番号を出す口（--next-id）のロックと PID の案内（毎回変わる。台帳 .id_ledger.jsonl は控えに入れる）と、tasks.json の移しのロック
+00_タスク管理/data/.id_ledger.lock
+00_タスク管理/data/.id_ledger.pid
+00_タスク管理/data/.tasks.json.migrate.lock
 scripts/auto/last_success_*.txt
 scripts/auto/last_timeout.txt
 .*.tmp
@@ -30,6 +34,8 @@ scripts/auto/last_timeout.txt
 .ai-bunshin-canary-*
 # 見張りが記録したコマンドの文面（トークンなどの秘密が入りうる）
 00_タスク管理/data/ng_log.jsonl
+# 確かめる人が書いてよい場所の記録（部下を呼ぶ前の hook が足す。指示書の頭の1行に案件の名前が入りうる。6時間で切れる）
+00_タスク管理/data/checker_paths.jsonl
 # 前の会話の索引と読みやすい形（会話の中身が入る。外に出さない）
 06_会話履歴/
 # 秘密の情報が書かれうるファイル（鍵・パスワード・接続設定。控えに入れると履歴に残り続ける）
