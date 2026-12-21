@@ -5,7 +5,7 @@ description: AI 分身の初回セットアップ。新しく使い始める人�
 
 # 初回セットアップ
 
-> 部下の呼び出しは `subagent_type: ai-bunshin:<名前>`。資料は `buka-a`（作成）→ `buka-b`（検証）、開発は `dev-a`（部下C・実装）→ `dev-b`（部下D・検証）、分析は `analyst`（部下F）→ `buka-b`、研修は `trainer`（部下G）→ `buka-b`、デザインが入るタスク（`design: true`）は作る人の前に `design`（部下E）。本人設定の `team.off` の部下は使わない。スクリプトは `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/update_dashboard.py"`。雛形は `${CLAUDE_PLUGIN_ROOT}/templates/`。
+> 部下の呼び出しは `subagent_type: ai-bunshin:maker`（作る人）か `ai-bunshin:checker`（確かめる人）。何のスキルで作る・確かめるかは、指示書の「読むスキル」で渡す（タスクの `skills` の欄から写す。資料は 文書、開発は 開発、分析は データ集計、研修は 研修、デザインが入るタスク（`design: true`）は作る人の前に デザイン）。本人設定の `team.off` の部下は使わない。スクリプトは `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/update_dashboard.py"`。雛形は `${CLAUDE_PLUGIN_ROOT}/templates/`。
 
 相手は初めて使う人。**専門用語を避け、1回に2〜3問ずつ、選択肢を付けて聞く**（AskUserQuestion を使う）。答えにくい質問は「あとで」でよいと伝える。すでに `設定/config.json` がある場合は、上書きせずに「作り直しますか？」と確認する。
 
@@ -23,7 +23,7 @@ description: AI 分身の初回セットアップ。新しく使い始める人�
 | OS | `uname`（見つからないと出たら Windows とみなす） | Mac 以外は自動実行が使えない（手動で `/ai-bunshin:daily-plan` などを使う）と伝えて続ける。Windows でも hook が動くように作ってある：hook は `scripts/run_py.sh` を通り、`python3` → `python` → `py -3` の順に、実際に動いて Python 3 と確かめられたものを自動で選ぶ（Windows の `python3` は Microsoft Store を開くだけの偽物のことがあるため、名前だけでは選ばない）。そのため Windows では、下の「Python 3」の行でどれか1つが動けばよく、動くものが無ければ止めて Python の入れ方を案内する。この仕組みは bash（Windows は Git for Windows の Git Bash）で動く【Windows の実機では未確認】。Windows の朝・夕方の自動実行は、手順5の「Windows の人」を案内する |
 | Python 3 | `python3 --version`（Windows で `python3` が無い、または Microsoft Store が開いたときは、`python --version`、`py -3 --version` を順に試す。どれか1つで「Python 3.x」と出ればよい） | `! brew install python`（Mac）など。**Windows** は https://www.python.org/downloads/ からインストーラを入れる（入れるとき「Add python.exe to PATH」にチェック）。入れたら Claude を開き直す |
 | openpyxl | `python3 -c "import openpyxl"`（Windows で `python3` が動かないときは `python -c "import openpyxl"`、それも動かなければ `py -3 -c "import openpyxl"` の順に試す） | `! python3 -m pip install --user openpyxl`（Windows で `python3` が動かないときは `! python -m pip …`、それも動かなければ `! py -3 -m pip …` の順）。「externally-managed-environment」と出たら、`! python3 -m venv ~/.ai-bunshin-venv && ~/.ai-bunshin-venv/bin/pip install openpyxl` を案内し、config.json の `path` の先頭に `~/.ai-bunshin-venv/bin`（絶対パス）を入れる（**この venv の手順は、Mac の自動実行（`config.json` の `path`）にしか効かない**。会話の中の hook は、ふだんの `python3` を使うので、venv の openpyxl は見えず、Excel の更新だけ飛ばされる（タスクボードとお願いの一覧は更新される）。Windows で同じ表示が出たら、`bin` を `Scripts` に読み替えるのが基本だが【未確認】なので、本人と確かめながら進める） |
-| まとめて入れる（`scripts/requirements.txt`：openpyxl・python-pptx・tzdata） | 上の確認が足りないものが複数あるとき、またはまとめて入れたいとき | `! python3 -m pip install --user -r "<プラグインの場所>/scripts/requirements.txt"`（Windows で `python3` が動かないときは `! python -m pip install --user -r "<プラグインの場所>\scripts\requirements.txt"`、それも動かなければ `! py -3 -m pip …` の順）。`<プラグインの場所>` は AI が実際のパス（`${CLAUDE_PLUGIN_ROOT}`）に読み替えて示す。tzdata は Windows の予定の時刻に要る（Mac は無くても動く）。python-pptx は部下A が PowerPoint を作るときに使う。「externally-managed-environment」と出たら、上の openpyxl の行と同じ扱い |
+| まとめて入れる（`scripts/requirements.txt`：openpyxl・python-pptx・tzdata） | 上の確認が足りないものが複数あるとき、またはまとめて入れたいとき | `! python3 -m pip install --user -r "<プラグインの場所>/scripts/requirements.txt"`（Windows で `python3` が動かないときは `! python -m pip install --user -r "<プラグインの場所>\scripts\requirements.txt"`、それも動かなければ `! py -3 -m pip …` の順）。`<プラグインの場所>` は AI が実際のパス（`${CLAUDE_PLUGIN_ROOT}`）に読み替えて示す。tzdata は Windows の予定の時刻に要る（Mac は無くても動く）。python-pptx は作る人（読むスキル：文書）が PowerPoint を作るときに使う。「externally-managed-environment」と出たら、上の openpyxl の行と同じ扱い |
 | 置き場所 | 今のフォルダが空か、仕事用のフォルダか | 新しいフォルダを作り（`mkdir -p ~/workspace/<名前>-ai`）、そこでプラグインを入れて（`cd ~/workspace/<名前>-ai && claude plugin install ai-bunshin@ai-bunshin-marketplace --scope project`）、そのフォルダで claude を起動し直すよう案内する。**Claude を開き直す前の作業なので、`!` を付けずにターミナル（Windows は PowerShell か Git Bash）で打ってもらう**。古い PowerShell は `&&` が使えないので、1行ずつに分ける。デスクトップアプリの人は、README の「A. デスクトップアプリ」（starter フォルダを開くだけ）の方が簡単 |
 
 ※ インストールのコマンドは AI が実行しない（NG）。本人に打ってもらう。
@@ -48,7 +48,7 @@ description: AI 分身の初回セットアップ。新しく使い始める人�
    - 別のフォルダのリポジトリは、編集の許可（`.claude/settings.json` の `permissions.additionalDirectories`）が要る。手順4の権限設定のときに一緒に入れる（`setup_settings.py` に `--add-dir <パス>` を付ける）
 
 **（3回目の続き）データ分析・研修**
-- データの集計・分析（売上・人事・アンケート・アクセス数など）を AI に頼むことはありますか？ 研修の教材作りはありますか？ → 無いものは config の `team.off` に入れる（`analyst`・`trainer`）。使う部下の数が上限（`team.max`、既定7）に入っているかも伝える
+- データの集計・分析（売上・人事・アンケート・アクセス数など）を AI に頼むことはありますか？ 研修の教材作りはありますか？ → 無いものは config の `team.off` に入れる（データの集計・研修にあたる今の部下の名前。名前は `.claude/ai-bunshin-details/tasks-json.md` の読み替えの表）。使う部下の数が上限（`team.max`、既定7）に入っているかも伝える
 
 **（3回目の続き）デザイン**
 - 会社や部署で決まったデザイン（Claude Design のデザインシステム、ロゴ・色・フォント）はありますか？どこにありますか（このアカウントで見えるか、別のアカウントか）？ → config の `design.systems` に「名前・場所・使う対象」で登録。別のアカウントにあって今は読めないなら、空のままにして「デザインの作業を始めるときにお願いを出す」と伝える

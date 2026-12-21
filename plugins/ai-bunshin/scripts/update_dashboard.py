@@ -10,6 +10,7 @@
   python3 scripts/update_dashboard.py --plan-context     # 9時のプランニングの材料（1行目 OPEN/SKIP）
   python3 scripts/update_dashboard.py --review-context   # 17時の振り返り会議の材料（1行目 OPEN/SKIP）
   python3 scripts/update_dashboard.py --task T001 T002    # 指定のタスクだけを JSON で出す（読むだけ。何も書かない）
+  python3 scripts/update_dashboard.py --next-id [N]       # 新しいタスクの番号を N 個出す（台帳に書き足す。tasks.json は書かない）
 """
 import argparse
 import heapq
@@ -23,6 +24,16 @@ import sys
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+
+# タスクの番号を出す口（--next-id）の排他ロックに使う。POSIX は fcntl、Windows は msvcrt（どちらかだけが入る）
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 # openpyxl は Excel（タスク管理.xlsx）を作るときだけ使う。入っていない環境でも、タスクボード・お願いの一覧・hook の出力は止めない
 try:
@@ -419,12 +430,76 @@ KIND_ICON = {"判断": "🔴", "申請": "📝", "設定": "🔧", "確認": "�
 
 # 振り分け：仕事の種類（type）ごとの、作る人（assignee）と確かめる人（reviewer）の組み合わせ
 MEMBER_LABEL = {"buka-a": "部下A", "buka-b": "部下B", "dev-a": "部下C", "dev-b": "部下D", "design": "部下E",
-                "analyst": "部下F", "trainer": "部下G"}
+                "analyst": "部下F", "trainer": "部下G", "maker": "作る人", "checker": "確かめる人"}
+# T460（設計 v9 の 6-1）：今の7つの値は、しばらく tasks.json にそのまま残す。作る人（maker）・確かめる人（checker）として読み替える
+ROLE_OF = {"buka-a": "maker", "buka-b": "checker", "dev-a": "maker", "dev-b": "checker", "design": "maker",
+           "analyst": "maker", "trainer": "maker", "maker": "maker", "checker": "checker"}
+LEGACY_MEMBERS = ("buka-a", "buka-b", "dev-a", "dev-b", "design", "analyst", "trainer")   # 今の7人の定義（全部移すまで残す）
+NEW_MEMBERS = ("maker", "checker")
+# 読むスキルの既定（設計 v9 の4章の表）。tasks.json の skills の欄が type の既定を含むかを見る
+TYPE_SKILLS = {"資料": ["文書"], "開発": ["開発"], "分析": ["データ集計"], "研修": ["研修"],
+               "調査・分析・設計": ["開発", "文書"]}
+ARTICLE_SKILLS = ["記事", "校閲"]      # 記事（type が資料で、題か category に「テックブログ」を含むもの）の既定。文書は type の既定で入る
+DESIGN_SKILLS = ["デザイン"]            # design: true の既定
+CHECK_SKILL = "確かめ"                  # 確かめだけの仕事（skills の欄にこれを入れる）
+# skills の書き方の小さなゆれ（前の「work-」「base-」「S:」「ai-bunshin:」を外したあとの言葉 → 決まった値）
+SKILL_ALIASES = {"dev": "開発", "development": "開発", "doc": "文書", "docs": "文書", "document": "文書", "article": "記事",
+                 "proofread": "校閲", "ui-test": "画面テスト", "uitest": "画面テスト", "design": "デザイン",
+                 "data": "データ集計", "training": "研修", "check": "確かめ", "checker": "確かめ", "確かめる": "確かめ"}
+# 今の7人の定義が受け持つ業務のスキル（金曜のまとめで、maker・checker の呼ばれた数をどの人に足すかの目安）
+LEGACY_SKILLS = {"buka-a": {"文書", "記事", "校閲"}, "buka-b": {"文書", "記事", "校閲"}, "dev-a": {"開発", "画面テスト"},
+                 "dev-b": {"開発", "画面テスト"}, "design": {"デザイン"}, "analyst": {"データ集計"}, "trainer": {"研修"}}
+ARTICLE_WORD = "テックブログ"
 
 
 def role_name(member):
     """本人に見せる出力用：dev-a などの記号を部下C などの役割名にする（本人の名前など、表に無いものはそのまま。tasks.json の値は変えない）。"""
     return MEMBER_LABEL.get(member, member) if member else ""
+
+
+def task_skills(t):
+    """タスクの skills の欄（読むスキル）を、言葉をそろえた集合で返す。欄が無い・空・読めない形のときは None（古いタスクとして、type の既定で見る）。
+    〔S:開発〕・ai-bunshin:work-開発 のような書き方も「開発」にそろえる。"""
+    raw = t.get("skills")
+    if isinstance(raw, str):
+        raw = re.split(r"[、,・/／\s]+", raw)
+    if not isinstance(raw, (list, tuple)):
+        return None
+    out = set()
+    for x in raw:
+        if not isinstance(x, str):
+            continue
+        x = x.strip().replace("〔", "").replace("〕", "")
+        for pre in ("ai-bunshin:", "work-", "base-", "S:"):
+            if x.startswith(pre):
+                x = x[len(pre):]
+        x = SKILL_ALIASES.get(x.lower(), x)
+        if x:
+            out.add(x)
+    return out or None
+
+
+def is_article_task(t):
+    """記事の仕事：type が資料で、題か category に「テックブログ」を含むもの（note と「記事」の言葉では見分けない）。"""
+    return t.get("type") == "資料" and ARTICLE_WORD in f"{t.get('title') or ''}{t.get('category') or ''}"
+
+
+def default_skills(t):
+    """そのタスクの読むスキルの既定（type・記事・design: true の和）。"""
+    out = set(TYPE_SKILLS.get(t.get("type"), []))
+    if is_article_task(t):
+        out |= set(ARTICLE_SKILLS)
+    if t.get("design"):
+        out |= set(DESIGN_SKILLS)
+    return out
+
+
+def counted_team():
+    """チームの人数に数える人。今の名前（7人の定義）と、新しい名前（maker・checker）を同じ人として二重に数えない：
+    今の名前のうち使うものが maker（か checker）に読み替わるなら、maker（か checker）は数えない。使わない（team.off）ものは数えない。"""
+    legacy = [m for m in LEGACY_MEMBERS if m not in TEAM_OFF]
+    active_roles = {ROLE_OF[m] for m in legacy}
+    return legacy + [r for r in NEW_MEMBERS if r not in TEAM_OFF and r not in active_roles]
 
 
 # 本人に見せる出力に添える短い言い換え（skills/status/SKILL.md の「ことばの説明」と同じ言い方）
@@ -448,12 +523,14 @@ def note_headers(ws, row, ncols):
             cell.comment = Comment(note, "AI")
 TEAM_OFF = set((_cfg.get("team") or {}).get("off", []))
 TEAM_MAX = int((_cfg.get("team") or {}).get("max", 7))
+# 種類ごとの、作る人・確かめる人の値の一覧（今の名前＋ maker・checker）。今は「どの種類があるか」を見るのに使う
+# （「type に合う部下か」の警告は外した。いまの警告は assignment_warnings を見る）
 ASSIGNMENT = {
-    "資料": ({"buka-a", "指揮官", "design"}, {"buka-b"}),
-    "調査・分析・設計": ({"指揮官"}, {"buka-b", "dev-b"}),
-    "開発": ({"dev-a", "指揮官", "design"}, {"dev-b"}),
-    "分析": ({"analyst", "指揮官"}, {"buka-b"}),
-    "研修": ({"trainer", "buka-a", "指揮官", "design"}, {"buka-b"}),
+    "資料": ({"buka-a", "maker", "指揮官", "design"}, {"buka-b", "checker"}),
+    "調査・分析・設計": ({"指揮官"}, {"buka-b", "dev-b", "checker"}),
+    "開発": ({"dev-a", "maker", "指揮官", "design"}, {"dev-b", "checker"}),
+    "分析": ({"analyst", "maker", "指揮官"}, {"buka-b", "checker"}),
+    "研修": ({"trainer", "maker", "buka-a", "指揮官", "design"}, {"buka-b", "checker"}),
 }
 
 FLAG_DONE = "✅ 完了"
@@ -1343,7 +1420,7 @@ def build_task_list(wb, ctx):
     ws = wb.create_sheet("タスク一覧")
     headers = ["優先順位", "ID", "タイトル", "部署", "種類", "デザイン", "作る人", "確かめる人", "ステータス", "状態", "pt", "進捗%",
                "開始日", "納期", "完了予定日", "完了日", "スプリント", "PDCA", "メモ"]
-    set_widths(ws, [9, 7, 40, 12, 12, 8, 10, 10, 10, 13, 5, 7, 11, 11, 11, 11, 10, 8, 40])
+    set_widths(ws, [9, 7, 40, 12, 12, 16, 10, 10, 10, 13, 5, 7, 11, 11, 11, 11, 10, 8, 40])
     for c, h in enumerate(headers, start=1):
         ws.cell(row=1, column=c, value=h)
     style_header(ws, 1, len(headers))
@@ -1354,7 +1431,7 @@ def build_task_list(wb, ctx):
     for i, t in enumerate(tasks, start=2):
         due = t.get("due")
         vals = [t.get("_rank") or "", t["id"], t["title"], t.get("department"), t.get("type", ""),
-                "部下E" if t.get("design") else "",
+                "作る人＋デザイン" if t.get("design") else "",
                 role_name(t.get("assignee")), role_name(t.get("reviewer")),
                 t["status"],
                 t["_flag"], t.get("points"), t.get("progress") or (100 if t["status"] == "完了" else 0),
@@ -1500,25 +1577,37 @@ def build_board_md(ctx):
 
 
 def assignment_warnings(tasks):
-    """種類と、作る人・確かめる人の組み合わせが「振り分け」の表に合わない未完了タスク。"""
+    """振り分けの警告（未完了のタスク。設計 v9 の6-1）。
+    ・使わない部下（team.off）が作る人・確かめる人になっている・種類（type）が未設定・作る人が未設定
+    ・作る人が確かめる人（checker）なのに、skills の欄に「確かめ」が無い
+    ・確かめる人が作る人と同じ
+    ・skills の欄が type の既定（記事・design: true を含む）を1つも含まない
+    skills の欄が無い古いタスクは type の既定で見るので、後ろの3つは警告しない（確かめる人が作る人と同じ、だけは欄に関係なく見る）。"""
     out = []
     for t in tasks:
         if t["status"] == "完了" or t.get("assignee") == OWNER:
             continue
         typ = t.get("type")
-        for who in (t.get("assignee"), t.get("reviewer")):
+        asg, rev = t.get("assignee"), t.get("reviewer")
+        for who in (asg, rev):
             if who in TEAM_OFF:
                 out.append(f"{t['id']}：{role_name(who)} は本人設定で使わない（team.off）")
         if not typ:
             out.append(f"{t['id']}：種類（type）が未設定")
             continue
-        makers, reviewers = ASSIGNMENT.get(typ, (None, None))
-        if makers is None:
+        if typ in ASSIGNMENT and not asg:
+            out.append(f"{t['id']}：{typ} なのに作る人が （未設定）")
+        if rev and rev == asg:
+            out.append(f"{t['id']}：確かめる人が作る人と同じ（{role_name(rev)}）")
+        skills = task_skills(t)
+        if skills is None:
             continue
-        if t.get("assignee") not in makers:
-            out.append(f"{t['id']}：{typ} なのに作る人が {role_name(t.get('assignee')) or '（未設定）'}")
-        if t.get("reviewer") and t["reviewer"] not in reviewers:
-            out.append(f"{t['id']}：{typ} なのに確かめる人が {role_name(t['reviewer'])}")
+        if ROLE_OF.get(asg) == "checker" and CHECK_SKILL not in skills:
+            out.append(f"{t['id']}：作る人が {role_name(asg)} なのに、読むスキルの欄に「{CHECK_SKILL}」が無い")
+        defaults = default_skills(t)
+        # 「確かめ」だけの欄は、type の既定で見る（既定を含むかは見ない）
+        if defaults and skills - {CHECK_SKILL} and not (skills & defaults):
+            out.append(f"{t['id']}：読むスキルの欄（{'・'.join(sorted(skills))}）が {typ} の既定（{'・'.join(sorted(defaults))}）を1つも含まない")
     return out
 
 
@@ -2414,7 +2503,7 @@ def team_summary(ctx, today):
         d = parse_date(t.get("done_date")) or parse_date(t.get("start"))
         return d is not None and since <= d <= today
 
-    members = [m for m in MEMBER_LABEL if m not in TEAM_OFF]
+    members = counted_team()   # 今の名前と maker・checker を二重に数えない（counted_team）
     joined = (_cfg.get("team") or {}).get("joined", {})
     starts = [parse_date(ds["date"]) for ds in ctx["data"].get("daily_sprints", [])] + \
              [parse_date(t.get("start")) for t in tasks if t.get("start")]
@@ -2426,21 +2515,45 @@ def team_summary(ctx, today):
     lines = ["## チームのまとめ（金曜）", f"- 使う部下の数／上限：{len(members) + len(local_agents)}／{TEAM_MAX}"
              f"（共通 {len(members)}、本人用 {len(local_agents)}{'：' + '・'.join(local_agents) if local_agents else ''}"
              f"{'、使わない：' + '・'.join(MEMBER_LABEL.get(m, m) for m in sorted(TEAM_OFF)) if TEAM_OFF else ''}）"]
+    def mine(m, t):
+        """そのタスクがその人の仕事か。
+        ・数える maker・checker は、今の名前で書かれた仕事（buka-a など）も自分の仕事に数える
+        ・今の7人は、maker・checker の値で書かれた仕事も、同じ役なら自分の仕事に数える（6-1 の読み替えの逆）。
+          skills の欄で業務が分かるときは、その業務を受け持つ人にだけ足す（欄が無い・業務が分からないときは、同じ役の全員に足す）。
+          足さないと、maker・checker で書いたとたんに今の7人が全員「やめる候補」に出てしまう"""
+        who = (t.get("assignee"), t.get("reviewer"))
+        if m in who or (m in NEW_MEMBERS and any(ROLE_OF.get(w) == m for w in who)):
+            return True
+        if m in LEGACY_MEMBERS and ROLE_OF[m] in who:
+            skills = task_skills(t)
+            same_role = [x for x in LEGACY_MEMBERS if ROLE_OF[x] == ROLE_OF[m]]
+            relevant = [x for x in same_role if skills and LEGACY_SKILLS[x] & skills]
+            return m in (relevant or same_role)
+        return False
+
     for m in members + local_agents:
-        n7 = sum(1 for t in tasks if m in (t.get("assignee"), t.get("reviewer")) and touched(t, last7))
-        n14 = sum(1 for t in tasks if m in (t.get("assignee"), t.get("reviewer")) and touched(t, last14))
+        n7 = sum(1 for t in tasks if mine(m, t) and touched(t, last7))
+        n14 = sum(1 for t in tasks if mine(m, t) and touched(t, last14))
         since = parse_date(joined.get(m)) or first_day
         days = (today - since).days
-        flag = ("　← 2週間 呼ばれていない（やめる候補）" if n14 == 0 and days >= 14
+        # maker・checker は共通の土台の定義（いつも使う）なので、やめる候補には出さない（T460）
+        flag = ("　← 2週間 呼ばれていない（やめる候補）" if n14 == 0 and days >= 14 and m not in NEW_MEMBERS
                 else (f"（参加から{days}日。1週間のお試し中）" if m in joined and days < 7 else ""))
         lines.append(f"- {role_name(m)}（{m}）：直近7日 {n7} 件／14日 {n14} 件{flag}")
+    for m in NEW_MEMBERS:   # 今の名前の部下と同じ人として数えていない maker・checker が、タスクに書かれていたら1行だけ見せる（数には入れない）
+        if m in members or m in TEAM_OFF:
+            continue
+        lit = [t for t in tasks if m in (t.get("assignee"), t.get("reviewer"))]
+        n7, n14 = sum(1 for t in lit if touched(t, last7)), sum(1 for t in lit if touched(t, last14))
+        if n14:
+            lines.append(f"- {role_name(m)}（{m}）：直近7日 {n7} 件／14日 {n14} 件（今の名前の部下と同じ人。人数には入れない）")
     roles = {}
     for t in tasks:
         note = t.get("note") or ""
         if "役：" in note and touched(t, last7):
             name = note.split("役：", 1)[1].split()[0].split("／")[0].strip("（）()")
             roles.setdefault(name, []).append(t["id"])
-    lines.append("- 役を渡した仕事（直近7日）：" + ("、".join(f"{k}：{'・'.join(v)}" + ("（2回以上＝部下を足す候補）" if len(v) >= 2 else "")
+    lines.append("- 役を渡した仕事（直近7日）：" + ("、".join(f"{k}：{'・'.join(v)}" + ("（2回以上＝業務のスキルを足す候補）" if len(v) >= 2 else "")
                                                      for k, v in roles.items()) or "なし"))
     log = "\n".join(p.read_text(encoding="utf-8") for p in SPRINT_DIR.glob("*/do_log.md"))
     lines.append(f"- Opus に上げた記録（do_log 全体の「Opus に上げた理由」の行数）：{log.count('Opus に上げた理由')}")
@@ -2570,17 +2683,39 @@ def validate_shape(data):
     return errors
 
 
+def _task_brief(t, nth):
+    """重なりの文の1件ぶん：何件目・題名の頭20文字・status・assignee（あれば created）。どちらが後から足されたかは言わない。"""
+    title = " ".join(str(t.get("title", "")).split())
+    title = title[:20] + ("…" if len(title) > 20 else "")
+    text = f"{nth}件目『{title}』{t.get('status') or '未設定'}・{t.get('assignee') or '未設定'}"
+    if t.get("created"):
+        text += f"・created {t.get('created')}"
+    return text
+
+
+def duplicate_id_message(tid, first, second, nth):
+    """ID が重なったときの文（T421）。2件の中身と、付け替え先は --next-id で出すこと（手で選ばない）を案内する。
+    付け替え先の番号そのものは入れない（検査のたびに台帳へ書くと欠番が増えるため）。どちらが後かは言い切らない（tasks.json の並びは足した順ではない）。"""
+    return (f"ID が重複しています: {tid}（{_task_brief(first, 1)}／{_task_brief(second, nth)}）。"
+            f"片方を付け替えるときは、番号を `--next-id` で出す（手で選ばない）。"
+            f"depends_on・related・note・daily_sprints の中の {tid} も確かめる")
+
+
 def validate(data):
     errors = validate_shape(data)
     if errors:
         return errors
     ids = set()
+    seen = {}   # id → その ID で最初に見つけたタスクと、同じ ID が何件目か（重なりの文に2件の中身を出すため）
     for t in data.get("tasks", []):
         for key in ("id", "title", "status"):
             if key not in t:
                 errors.append(f"{t.get('id', '?')}: '{key}' がありません")
         if t.get("id") in ids:
-            errors.append(f"ID が重複しています: {t.get('id')}")
+            seen[t.get("id")][1] += 1
+            errors.append(duplicate_id_message(t.get("id"), seen[t.get("id")][0], t, seen[t.get("id")][1]))
+        else:
+            seen[t.get("id")] = [t, 1]
         ids.add(t.get("id"))
         if t.get("status") not in STATUSES:
             errors.append(f"{t.get('id')}: ステータス '{t.get('status')}' は {STATUSES} のいずれかにしてください")
@@ -2700,6 +2835,247 @@ def _take_migrate_lock(lock):
             f.write(str(os.getpid()))
         return True
     return False
+
+
+# ---------- タスクの番号を出す口（--next-id。T421） ----------
+# 新しいタスクの番号は、ここが出して台帳（.id_ledger.jsonl）に書いた番号だけを使う（最大+1 を各 AI が数えない）。
+# 守り方：①ロック（.id_ledger.lock）を OS の排他ロックで掛け、②その間に「tasks.json の最大」と「台帳の最大」の大きい方+1 を決めて
+# 台帳に書き足し、③ロックを外してから番号を出す。止まったロックは持ち主のプロセスが終われば OS が外す（古いかを調べて取り直す処理は持たない）。
+# 移しのロック（_take_migrate_lock）とは別物で、そちらは変えない。
+# ロックのファイルは消さずに置き、中身は空のまま（Windows の msvcrt.locking は、ロックした範囲を他の実行が読めないため）。
+# 外から消されたとき（git clean や人の片づけ）は、持っている実行と、作り直して取る実行が別のファイルに掛けて同時に取れうる。
+# 掛けている間のごく短い窓でしか起きないので、検出の処理は持たない（設計 T421 低4。普通の運用では起きない）。
+ID_LEDGER_NAME = ".id_ledger.jsonl"
+ID_LOCK_NAME = ".id_ledger.lock"
+ID_PID_NAME = ".id_ledger.pid"
+ID_LOCK_TRIES = 50          # 0.2 秒おきに最大 50 回（約10秒）
+ID_LOCK_INTERVAL = 0.2
+ID_COUNT_MAX = 20
+_ID_RE = re.compile(r"T([0-9]+)", re.ASCII)
+_O_BINARY = getattr(os, "O_BINARY", 0)   # Windows で改行を変換させない
+
+
+class IdIssueError(Exception):
+    """番号を出せない理由（本人・AI に見せる日本語）。"""
+
+
+def _id_number(value):
+    """"T423" → 423。T の後ろが数字だけのもの以外は None。"""
+    m = _ID_RE.fullmatch(value) if isinstance(value, str) else None
+    return int(m.group(1)) if m else None
+
+
+def _tasks_max_number(data):
+    tl = data.get("tasks")
+    if not isinstance(tl, list):
+        raise IdIssueError("tasks.json の tasks が一覧の形ではないため、番号を出せません")
+    nums = [_id_number(t.get("id")) for t in tl if isinstance(t, dict)]
+    return max([n for n in nums if n is not None], default=0)
+
+
+def _read_id_ledger(path):
+    """台帳（1行1件の JSON）を読む。戻り値は（最大の番号か None、読めない行の数、台帳があるか）。
+    読めない行（途中で切れた行・手で書き換えた行）は飛ばす。台帳の中身は書き換えない。"""
+    try:
+        raw = Path(path).read_bytes()
+    except FileNotFoundError:
+        return None, 0, False
+    except OSError as e:
+        raise IdIssueError(f"台帳（{ID_LEDGER_NAME}）を読めませんでした（{type(e).__name__}）")
+    best, skipped = None, 0
+    for line in raw.split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            n = _id_number(json.loads(line.decode("utf-8")).get("id"))
+        except (ValueError, AttributeError):   # UnicodeDecodeError・JSONDecodeError は ValueError。{ } でない行は AttributeError
+            n = None
+        if n is None:
+            skipped += 1
+        else:
+            best = n if best is None else max(best, n)
+    return best, skipped, True
+
+
+def _append_id_ledger(path, ids):
+    """台帳に N 行を1回の書き込みで足す（途中で落ちても、切れた行が残るのは最後の1行だけ）。
+    最後の1バイトが改行でなければ（前の書き足しが途中で切れた）、改行から書く。"""
+    at = current_now().strftime("%Y-%m-%d %H:%M")
+    by = "auto" if os.environ.get("AI_BUNSHIN_AUTO_RUN") else "chat"
+    body = "".join(json.dumps({"id": i, "at": at, "by": by}, ensure_ascii=False) + "\n" for i in ids).encode("utf-8")
+    prefix = b""
+    try:
+        with open(path, "rb") as f:
+            if f.seek(0, os.SEEK_END) > 0:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    prefix = b"\n"
+    except FileNotFoundError:
+        pass
+    data = prefix + body
+    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_BINARY, 0o644)
+    try:
+        if os.write(fd, data) != len(data):
+            raise OSError("台帳に最後まで書けませんでした")
+        try:
+            os.fsync(fd)   # 書いたことを確かめてから番号を出す（できない環境では飛ばす）
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+
+def _id_lock_try(fd):
+    """排他ロックを1回だけ試す。取れたら True。POSIX は flock、Windows は先頭の1バイトに msvcrt.locking。"""
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)   # msvcrt.locking は今の位置から数える。いつも先頭の1バイトに掛ける
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _id_lock_acquire(lock_path):
+    """ロックを取る。取れなければ 0.2 秒おきに最大 50 回（約10秒）待つ。取れたら fd、取れなければ None。
+    fd は子のプロセスに渡さない（os.open の fd は Python 3.4 から既定で渡らない。念のため明示する）。"""
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | _O_BINARY, 0o600)
+    try:
+        os.set_inheritable(fd, False)
+        for i in range(ID_LOCK_TRIES):
+            if _id_lock_try(fd):
+                return fd
+            if i < ID_LOCK_TRIES - 1:
+                time.sleep(ID_LOCK_INTERVAL)
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+    return None
+
+
+def _id_lock_release(fd):
+    """ロックを外してから閉じる。Windows は、閉じるだけだと外れるまでに時間がかかることがあるので、先頭に戻って LK_UNLCK してから閉じる。"""
+    try:
+        if msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        elif fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass   # 外せなくても閉じる（閉じれば、持ち主が終わるときに OS が外す）
+    finally:
+        os.close(fd)
+
+
+def _id_pid_write(pid_path):
+    """案内のために、自分の PID を別のファイルに書く（ロックを取った後だけ呼ぶ）。PID＋改行を1回の書き込みで。
+    書けなくても番号は出す（案内のファイルの失敗で止めない）。"""
+    try:
+        fd = os.open(str(pid_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o644)
+        try:
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _id_pid_read(pid_path):
+    """案内のためだけに PID を読む（ロックなし。番号の決定には使わない）。数字＋改行で終わる完全な形だけを PID にし、
+    空・途中で切れた・読めないときは None（PID 不明）。"""
+    try:
+        raw = Path(pid_path).read_bytes()
+    except OSError:
+        return None
+    m = re.fullmatch(rb"([0-9]{1,10})\n", raw)
+    return int(m.group(1)) if m else None
+
+
+def _id_wait_failed_message(pid_path):
+    pid = _id_pid_read(pid_path)
+    secs = round(ID_LOCK_INTERVAL * (ID_LOCK_TRIES - 1))
+    msg = f"番号を出せませんでした：ほかの実行が約{secs}秒たっても、番号の台帳を離しません。"
+    if pid is None:
+        msg += "持ち主の PID は分かりません。"
+    else:
+        msg += f"いま番号を出しているのはおそらく PID {pid} です。"
+        # os.kill(pid, 0) は Windows ではプロセスを終了させてしまうので、生きているかの確認は POSIX だけ
+        if os.name == "posix" and not _pid_alive(pid):
+            msg += "（そのプロセスはもう終わっているかもしれません。少し待ってやり直してください）"
+        elif os.name == "posix":
+            # PID は別のプロセスに再利用されていることがある。止める前に、何のプロセスかを確かめてもらう
+            msg += (f"止まっているなら、先に `! ps -p {pid} -o command=` で update_dashboard.py かを確かめてから、"
+                    f"`! kill {pid}` で止めてください（止まれば OS がロックを外します）。")
+        # Windows は PID を出すだけ（止め方は案内しない）
+    return msg + "番号が出なかったときは、最大+1 で登録せず、10秒あけて1回だけやり直してください。"
+
+
+def issue_next_ids(count):
+    """--next-id：新しい番号を count 個、1行に1つずつ標準出力に出す。台帳に書き足す。
+    tasks.json・Excel・ボードは書かない（validate も通さない：重なっている最中でも、JSON として読めれば番号が出る）。
+    ほかの文は標準エラーに出す。出せなかったときは終了コード 1。"""
+    base = TASKS_JSON.parent
+    lock_path, pid_path, ledger_path = base / ID_LOCK_NAME, base / ID_PID_NAME, base / ID_LEDGER_NAME
+    try:
+        fd = _id_lock_acquire(lock_path)
+    except OSError as e:
+        print(f"番号を出せませんでした：ロックのファイルを開けませんでした（{type(e).__name__}）。00_タスク管理/data/ に書けるか確かめてください。"
+              "最大+1 で登録せず、本人に伝えてください", file=sys.stderr)
+        return 1
+    if fd is None:
+        print(_id_wait_failed_message(pid_path), file=sys.stderr)
+        return 1
+    ids, notes, error = None, [], None
+    try:   # ここから _id_lock_release までが、ロックの下（PID の書き直し・読み・番号の決定・書き足しを全部入れる）
+        _id_pid_write(pid_path)
+        try:
+            data = load_tasks(TASKS_JSON, normalize=False)
+        except BadFile as e:
+            raise IdIssueError(f"{e}（番号を出していません）")
+        top_tasks = _tasks_max_number(data)
+        top_ledger, skipped, _ = _read_id_ledger(ledger_path)
+        start = max(top_tasks, top_ledger or 0) + 1
+        ids = [f"T{start + i:03d}" for i in range(count)]   # 999 を超えたら T1000（桁が増える）
+        _append_id_ledger(ledger_path, ids)
+        if skipped:
+            notes.append(f"台帳（{ID_LEDGER_NAME}）に読めない行が {skipped} 行ありました（飛ばして続けました。台帳は書き換えていません）")
+    except IdIssueError as e:
+        ids, error = None, str(e)
+    except OSError as e:
+        ids, error = None, (f"番号を出せませんでした：台帳に書けませんでした（{type(e).__name__}）。00_タスク管理/data/ に書けるか確かめてください。"
+                            "最大+1 で登録せず、本人に伝えてください")
+    finally:
+        _id_lock_release(fd)
+    if error:
+        print(error, file=sys.stderr)
+        return 1
+    for n in notes:
+        print(n, file=sys.stderr)
+    print("\n".join(ids))   # ロックを外した後に出す（出す前に落ちても台帳に行があるので、次の人と重ならない。欠番になるだけ）
+    return 0
+
+
+def unissued_id_notice():
+    """hook の知らせ（T421 D4）：tasks.json の T 番号の最大が台帳の最大より大きいとき、1行を返す。そうでなければ None。
+    台帳が無いとき（入れた直後）・台帳に読める行が無いときは比べない。ロックは取らず、台帳は読むだけ（止めない知らせなので待たない）。"""
+    try:
+        base = TASKS_JSON.parent
+        top_ledger, _skipped, exists = _read_id_ledger(base / ID_LEDGER_NAME)
+        if not exists or top_ledger is None:
+            return None
+        top_tasks = _tasks_max_number(load_tasks(TASKS_JSON, normalize=False))
+    except Exception:   # 知らせのせいで hook を止めない
+        return None
+    if top_tasks > top_ledger:
+        return (f"[番号の知らせ] T{top_tasks:03d} は `--next-id` で出した番号ではありません（重なりの恐れ）。"
+                "新しい番号は update_dashboard.py の `--next-id` で出してください（止めてはいません）")
+    return None
 
 
 def _make_backup(path, today, raw):
@@ -2964,6 +3340,17 @@ def main():
                               + ("直らなければ、この文面とログを AI に見せてください" if logged else "直らなければ、この文面を AI に見せてください"), _Mode, 1)
 
 
+def id_count(text):
+    """--next-id の個数。1〜ID_COUNT_MAX の整数。"""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"個数は 1〜{ID_COUNT_MAX} の整数にしてください（今は {text!r}）")
+    if not 1 <= n <= ID_COUNT_MAX:
+        raise argparse.ArgumentTypeError(f"個数は 1〜{ID_COUNT_MAX} の整数にしてください（今は {text!r}）")
+    return n
+
+
 def _main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--hook", action="store_true", help="PostToolUse hook として実行")
@@ -2976,6 +3363,9 @@ def _main():
     ap.add_argument("--today-status", action="store_true", help="今日の日次スプリントの status を表示（なければ空）")
     ap.add_argument("--task", nargs="+", metavar="T0XX",
                     help="指定のタスクだけを JSON で表示（読むだけ。tasks.json・Excel・ボードなど何も書かない。無い ID は知らせて終了コード1）")
+    ap.add_argument("--next-id", nargs="?", const=1, default=None, type=id_count, metavar="N",
+                    help="新しいタスクの番号を N 個（省略は1個）出す。1行に1つ。台帳（.id_ledger.jsonl）に書き足す。"
+                         "tasks.json・Excel・ボードは書かない。新しいタスクの番号は、必ずこれで出す")
     args = ap.parse_args()
     today = args.today or date.today()
     global _NOW_OVERRIDE
@@ -3026,6 +3416,9 @@ def _main():
     if args.task:
         return show_tasks(args.task)
 
+    if args.next_id is not None:   # CONFIG_ERROR・validate より前（重なっている最中でも、JSON として読めれば番号が出る）
+        return issue_next_ids(args.next_id)
+
     if CONFIG_ERROR:   # 設定が読めないまま既定値で進めると、別の名前のファイルを作ってしまう。案内を出して止まる（hook は止めない）
         if args.hook:   # ただし tasks.json も壊れているときは、config が壊れていても伝える（終了コード 2＝Claude に直させる）
             try:
@@ -3060,6 +3453,10 @@ def _main():
     text = summary_text(ctx, with_ids=not (args.session or args.hook)) + (f"\n{note}" if note and not args.hook else "")
     if ctx.get("migrated"):
         text += f"\n{ctx['migrated']}"
+    if args.hook:   # --next-id で出していない番号の知らせ（止めない。まとめの先頭に1行）
+        id_notice = unissued_id_notice()
+        if id_notice:
+            text = id_notice + "\n" + text
     if args.session:
         # 共通の指揮官ルールは .claude/rules/ai-bunshin-common.md に写す（自動で読み込まれる）
         sync_problems, sync_state = [], {}

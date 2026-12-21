@@ -1,6 +1,8 @@
 """仕事の種類と担当の一覧（T111）のテスト。ルール（rules/commander.md）とスクリプト（scripts/update_dashboard.py）が食い違わない。
-- A. 部下の名前：役割分担の表の部下（部下A〜G と subagent_type）が、スクリプトの MEMBER_LABEL と agents/ のファイルに一致する
-- B. 振り分けの表：種類ごとの作る人・確かめる人が、スクリプトの ASSIGNMENT と一致する（どちらかを変えると落ちる）
+- A. 部下の名前：役割分担の表の作る人・確かめる人（subagent_type `ai-bunshin:maker`・`ai-bunshin:checker`）が、スクリプトの MEMBER_LABEL と agents/ のファイルに一致する。
+     今の7つの名前（buka-a など）は ROLE_OF で maker・checker に読み替わる（T460 の6-1）
+- B. 振り分けの表：種類ごとの読むスキルの既定（commander.md の表）が、スクリプトの TYPE_SKILLS と一致する。作る人・確かめる人の欄の「作る人」「確かめる人」が、
+     スクリプトの ASSIGNMENT に maker・checker が入っているかと合う（どちらかを変えると落ちる）。
      スクリプトだけが許している作る人（指揮官・部下E・部下A など）は、下の SCRIPT_ONLY_MAKERS に書いたものだけ。増減したら落ちる
 - C. 表の崩れ：commander.md のすべての表が Markdown の表として読める（見出し行・区切り行・列の数・前の空行）
 - D. 文面：振り分けの回答例は役割名、`! …` に説明がある、確かめる部下（B・D）に作る側向けの「対応表で返す」の行が無い
@@ -18,14 +20,14 @@ COMMANDER_PATH = os.environ.get("COMMANDER_PATH") or os.path.join(PLUGIN, "rules
 DASH_PATH = os.environ.get("DASH_PATH") or os.path.join(PLUGIN, "scripts", "update_dashboard.py")
 AGENTS_DIR = os.environ.get("AGENTS_DIR") or os.path.join(PLUGIN, "agents")
 
-# スクリプトだけが許している作る人（ルールの表に無い）。ルールの表に合わせて直すか、表に足すかは、本人が決める（T111 の報告を参照）。
+# スクリプトだけが許している作る人（ルールの表には「作る人」としか書かない。今の名前の作る人・指揮官・design）。
 # ここに書いたものと違いが出たら落ちる＝どちらかを変えたときに気づける
 SCRIPT_ONLY_MAKERS = {
-    "資料": {"指揮官", "design"},
+    "資料": {"buka-a", "指揮官", "design"},
     "調査・分析・設計": set(),
-    "開発": {"指揮官", "design"},
-    "分析": {"指揮官"},
-    "研修": {"buka-a", "指揮官", "design"},
+    "開発": {"dev-a", "指揮官", "design"},
+    "分析": {"analyst", "指揮官"},
+    "研修": {"trainer", "buka-a", "指揮官", "design"},
 }
 NOT_IN_SCRIPT = {"本人"}   # 本人の仕事は assignee が本人のとき、スクリプトが検査しない（表には書く）
 
@@ -116,14 +118,16 @@ print("## A. 部下の名前")
 
 @case
 def a1_roles_table_members_match_member_label():
-    label = script_value("MEMBER_LABEL")   # {"buka-a": "部下A", ...}
+    label = script_value("MEMBER_LABEL")   # {"buka-a": "部下A", ..., "maker": "作る人", "checker": "確かめる人"}
     rows = {}
     for r in role_table()[2:]:
         c = cells(r)
-        m = re.match(r"(部下[A-Z])（subagent_type `ai-bunshin:([^`]+)`）", c[0])
+        m = re.match(r"(.+?)（subagent_type `ai-bunshin:([^`]+)`）", c[0])
         if m:
             rows[m.group(2)] = m.group(1)
-    assert rows == label, f"役割分担の表 {rows} ／ スクリプト {label}"
+    assert rows == {"maker": "作る人", "checker": "確かめる人"}, f"役割分担の表 {rows}"
+    for k, v in rows.items():
+        assert label.get(k) == v, f"{k} は {label.get(k)} のはずが {v}"
 
 
 @case
@@ -134,15 +138,15 @@ def a2_every_member_has_an_agent_file():
 
 
 @case
-def a3_assignment_table_labels_match_member_label():
-    label = script_value("MEMBER_LABEL")
-    seen = 0
-    for r in assignment_table()[2:]:
-        for cell in cells(r)[2:]:
-            for m in re.finditer(r"`([a-z-]+)`（(部下[A-Z])）", cell):
-                seen += 1
-                assert label.get(m.group(1)) == m.group(2), f"{m.group(1)} は {label.get(m.group(1))} のはずが {m.group(2)}"
-    assert seen >= 6, f"部下の呼び名の付いた箇所が少ない（{seen}）"
+def a3_legacy_names_read_as_maker_or_checker():
+    """今の7つの名前の読み替え（設計 v9 の6-1）。部下の名前の読み替えは ROLE_OF にだけある。"""
+    label, role_of = script_value("MEMBER_LABEL"), script_value("ROLE_OF")
+    legacy = {k for k in label if k not in ("maker", "checker")}
+    assert set(role_of) == set(label), f"ROLE_OF {sorted(role_of)} ／ MEMBER_LABEL {sorted(label)}"
+    assert {role_of[k] for k in legacy} == {"maker", "checker"}, role_of
+    for k, v in {"buka-a": "maker", "buka-b": "checker", "dev-a": "maker", "dev-b": "checker", "design": "maker",
+                 "analyst": "maker", "trainer": "maker"}.items():
+        assert role_of[k] == v, f"{k} は {role_of[k]} のはずが {v}"
 
 
 # ---------- B. 振り分けの表 ----------
@@ -150,12 +154,16 @@ print("## B. 振り分けの表とスクリプト")
 
 
 def commander_assignment():
+    """種類 → (作る人の欄の文, 確かめる人の欄の文)。"""
     out = {}
     for r in assignment_table()[2:]:
         c = cells(r)
         typ = next(iter(ids(c[0])))
-        out[typ] = (ids(c[2]), ids(c[3]))
+        out[typ] = (c[2], c[3])
     return out
+
+
+SKILL_WORDS = ["文書", "開発", "データ集計", "研修", "記事", "校閲", "画面テスト", "デザイン"]
 
 
 @case
@@ -164,31 +172,46 @@ def b1_same_types():
     script = set(script_value("ASSIGNMENT"))
     assert types - NOT_IN_SCRIPT == script, f"ルールの表 {sorted(types)} ／ スクリプト {sorted(script)}"
     assert NOT_IN_SCRIPT <= types, "本人の行が表に無い"
+    assert set(script_value("TYPE_SKILLS")) <= script, "TYPE_SKILLS に ASSIGNMENT に無い種類がある"
 
 
 @case
-def b2_makers_in_table_are_allowed_by_script():
+def b2_table_says_maker_and_checker_when_the_script_allows_them():
     table, script = commander_assignment(), script_value("ASSIGNMENT")
-    for typ, (mk, _rv) in table.items():
+    for typ, (mk, rv) in table.items():
         if typ in NOT_IN_SCRIPT:
             continue
-        assert mk <= script[typ][0], f"{typ}：表の作る人 {sorted(mk)} がスクリプトの {sorted(script[typ][0])} に無い"
+        if "作る人" in mk and not mk.startswith("`指揮官`"):   # 指揮官が作る行は、データ集計を出す先として「作る人」と書いてあるだけ
+            assert "maker" in script[typ][0], f"{typ}：表は作る人と書くが、スクリプトの作る人に maker が無い"
+        if "確かめる人" in rv:
+            assert "checker" in script[typ][1], f"{typ}：表は確かめる人と書くが、スクリプトの確かめる人に checker が無い"
+        assert "確かめる人" in rv, f"{typ}：確かめる人の欄に「確かめる人」が無い：{rv[:40]}"
 
 
 @case
-def b3_reviewers_are_equal():
-    table, script = commander_assignment(), script_value("ASSIGNMENT")
-    for typ, (_mk, rv) in table.items():
-        if typ in NOT_IN_SCRIPT:
-            continue
-        assert rv == script[typ][1], f"{typ}：表の確かめる人 {sorted(rv)} ／ スクリプト {sorted(script[typ][1])}"
+def b3_default_skills_in_the_table_match_the_script():
+    """表の「作る人（文書…）」の括弧の中の既定スキルが、スクリプトの TYPE_SKILLS（調査・分析・設計は確かめる人の欄）と合う。"""
+    table, skills = commander_assignment(), script_value("TYPE_SKILLS")
+    for typ, want in skills.items():
+        mk, rv = table[typ]
+        cell = rv if typ == "調査・分析・設計" else mk
+        for sk in want:
+            assert sk in cell, f"{typ}：既定のスキル「{sk}」が表の「{cell[:50]}」に無い"
+    assert "記事" in table["資料"][0] and "校閲" in table["資料"][1], "資料の行に記事・校閲の既定が無い"
+    for typ, (mk, rv) in table.items():
+        if typ in skills and not mk.startswith("`指揮官`"):
+            for sk in SKILL_WORDS:
+                if sk in mk + rv:
+                    allowed = set(skills[typ]) | {"記事", "校閲", "画面テスト"}
+                    assert sk in allowed, f"{typ}：表にあるスキル「{sk}」がスクリプトの既定（{skills[typ]}）に無い"
 
 
 @case
 def b4_script_only_makers_are_exactly_the_known_ones():
-    table, script = commander_assignment(), script_value("ASSIGNMENT")
+    """スクリプトの作る人のうち、表で「作る人」と書いた分（maker）を除いたものが、控えと同じ。"""
+    script, table = script_value("ASSIGNMENT"), commander_assignment()
     for typ, known in SCRIPT_ONLY_MAKERS.items():
-        extra = script[typ][0] - table[typ][0]
+        extra = script[typ][0] - {"maker"} - ({"指揮官"} if "`指揮官`" in table[typ][0] else set())   # 表に指揮官と書いた行は控えに数えない
         assert extra == known, f"{typ}：スクリプトだけの作る人 {sorted(extra)} ／ 控え {sorted(known)}"
     assert set(SCRIPT_ONLY_MAKERS) == set(script), "控えの種類がスクリプトと違う"
 
@@ -241,7 +264,9 @@ def commander_text():
 def d1_assignment_example_uses_role_names():
     t = commander_text()
     assert "開発なので部下C" not in t, "振り分けの回答例が「開発なので部下C」のまま"
-    assert "開発の担当（部下C）" in t, "振り分けの回答例に「開発の担当（部下C）」が無い"
+    ex = next((l for l in LINES if "回答に1行で伝える" in l), "")
+    assert "作る人" in ex and "確かめる人" in ex, f"振り分けの回答例に「作る人」「確かめる人」が無い：{ex[:80]}"
+    assert "部下C" not in ex and "部下D" not in ex, f"振り分けの回答例に部下C・部下D が残っている：{ex[:80]}"
 
 
 @case

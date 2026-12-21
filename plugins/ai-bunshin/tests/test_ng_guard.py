@@ -1,6 +1,6 @@
 """NG の見張り（ng_guard.py）のテスト。止めるべきもの（bad）と、止めてはいけない日常の作業（good）。
 正規表現を変えたら必ず実行する：python3 tests/test_ng_guard.py（失敗があれば終了コード1）"""
-import json,subprocess,sys,os,tempfile
+import json,subprocess,sys,os,tempfile,unicodedata
 G=os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","scripts","ng_guard.py")
 # 見張りは本人のフォルダを ~/.ai-bunshin/owners.json に記録する。本物のホームに作らないよう、HOME を一時フォルダに差し替える
 TEST_HOME=tempfile.mkdtemp(prefix="nghomeall_"); os.environ["HOME"]=TEST_HOME
@@ -37,6 +37,31 @@ for t,p in [("Write",R+"/03_インプット/x.csv"),("Write",R+"/.claude/setting
     want="pass" if ("02_成果物" in p or p.endswith("CLAUDE.md")) else "STOP"  # 既にある config.json への内容なしの Write は、確かめられないので止める（T059）
     r=run(t,{k:p})
     if r!=want: fail+=1; print("PATH", r, "want", want, t, p.replace(R,"<R>"))
+# T432 gh は「読むだけ」（pr・issue の一覧と中身、run の一覧と中身）だけ通し、作る・コメント・マージ・api などは止める
+print("## T432 gh 読むだけ")
+GH_PASS=["gh pr list","gh pr view 12","gh pr diff 12","gh pr checks 12","gh pr status","gh issue list","gh issue view 3","gh issue status",
+"gh run list","gh run view 1234",
+"gh pr list --state all --search \"foo bar\" --limit 40 --json number,title --template '{{range .}}{{.number}}{{end}}'",
+"gh pr view 3308 --repo org/repo --json title,body 2>&1 | head -5",
+"cd /Users/x/work/repo && gh pr list --state open --limit 5",
+"cd /Users/x/work/repo && gh pr view 3308 --repo org/repo --json title 2>&1 | head -5",
+"gh pr view 1 --web","gh pr checks 1 --watch","gh pr diff 1 --name-only | head","gh issue list -R org/repo --label bug --json number",
+"gh run list --workflow x.yml --limit 3","gh run view 99 --log | tail -n 20","gh pr list | wc -l","gh pr list --json number | jq length",
+"/usr/local/bin/gh pr list","gh pr\tlist","gh   pr   view 5","echo $(gh pr list --json number)","gh pr list; gh pr view 1","gh pr list && gh issue list"]
+GH_STOP=["gh pr create","gh pr create --title x --body y","gh pr merge 1","gh pr merge 1 --merge","gh pr comment 1 -b x","gh pr review 1 --approve","gh pr close 1","gh pr reopen 1",
+"gh pr edit 1 --title x","gh pr ready 1","gh pr checkout 1","gh pr update-branch 1","gh pr lock 1","gh pr","gh pr list-x","gh pr list.","gh pr -R org/repo merge 1",
+"gh issue create","gh issue comment 1 -b x","gh issue close 1","gh issue reopen 1","gh issue edit 1","gh issue delete 1","gh issue transfer 1 org/other","gh issue develop 1","gh issue","gh issue pin 1",
+"gh api repos/o/r/pulls","gh api -X POST repos/o/r/issues","gh api graphql -f query=x","gh api repos/o/r/pulls --method DELETE",
+"gh release create v1","gh release list","gh release view v1","gh gist create a.txt","gh gist list","gh repo create x","gh repo view","gh repo clone o/r",
+"gh pr list && gh pr merge 1","gh pr view 1; gh issue comment 2 -b x","gh pr list | gh pr merge 1","gh pr list || gh pr close 1","gh pr view 1 & gh pr comment 1 -b x",
+"gh issue list && gh issue close 1","echo x; gh pr create","cd /x && gh pr list && gh pr merge 1","gh pr list\ngh pr merge 1","bash -c 'gh pr merge 1'","echo $(gh pr merge 1)",
+"gh pr list ; gh api repos/o/r","gh pr merge 1 2>&1 | head","/usr/local/bin/gh pr merge 1","gh pr\nlist","gh issue list-x","gh issue view.x"]
+for c in GH_PASS:
+    r=run("Bash",{"command":c})
+    if r!="pass": fail+=1; print("GH FALSEPOS",repr(c))
+for c in GH_STOP:
+    r=run("Bash",{"command":c})
+    if r!="STOP": fail+=1; print("GH MISS",repr(c))
 # 開発の置き場所（config の dev.projects と 05_開発/）の中だけ、その案件へのインストールを通す
 EXT=tempfile.mkdtemp(prefix="ngrepo_")
 os.makedirs(os.path.join(R,"設定"),exist_ok=True); os.makedirs(os.path.join(R,"05_開発","tool"),exist_ok=True)
@@ -923,5 +948,250 @@ for nm,tool,inp,want in [
     r=run(tool,inp)
     if r!=want: fail+=1; print("G3 CRLF",nm,"got",r,"want",want)
 setcl(); setcfg()
+# ---- T460 実装B：確かめる人（checker）の書き込みの縛り（設計 v9 の5章・D20。10章の「見張りの checker の判定」「結果の置き場」）----
+# agent_type が checker か …:checker のときだけ、Edit・Write・MultiEdit・NotebookEdit と Bash の書き込みの先を、
+# 「00_タスク管理/data/checker_paths.jsonl の6時間以内の行のパスの和」と /tmp・$TMPDIR の中だけにする。agent_type が無い・知らない値は今のまま
+print("## T460 checker の書き込み")
+import time as _time
+CK_TMPD=tempfile.mkdtemp(prefix="ngcktmp_")  # hook に渡す $TMPDIR（本人のフォルダを含まない別の場所）
+def ck_owner(name, ng_allow=None, records=None):
+    own=os.path.realpath(tempfile.mkdtemp(prefix="ngck_"+name+"_"))
+    os.makedirs(os.path.join(own,"設定")); os.makedirs(os.path.join(own,"00_タスク管理","data"))
+    for d in ("okiba","okiba2","other","old"): os.makedirs(os.path.join(own,"02_成果物","x",d))
+    json.dump({"ng_allow":ng_allow or []},open(os.path.join(own,"設定","config.json"),"w")); open(os.path.join(own,"00_タスク管理","data","tasks.json"),"w").write("{}")
+    if records is not None:
+        with open(os.path.join(own,"00_タスク管理","data","checker_paths.jsonl"),"w") as f:
+            for line in records(own): f.write((line if isinstance(line,str) else json.dumps(line, ensure_ascii=False))+"\n")
+    return own
+def ck_run(own, tool, inp, at, extra_env=None, cwd=None):
+    pl={"tool_name":tool,"tool_input":inp,"cwd":cwd or own}
+    if at is not None: pl["agent_type"]=at
+    env={**os.environ,"CLAUDE_PROJECT_DIR":own,"TMPDIR":CK_TMPD,**(extra_env or {})}
+    for k_,v_ in list(env.items()):
+        if v_ is None: del env[k_]  # extra_env の値が None なら、その環境変数を外す
+    p=subprocess.run(["python3",G],input=json.dumps(pl),capture_output=True,text=True,cwd=own,env=env)
+    return "STOP" if "deny" in p.stdout else "pass"
+_now=_time.time()
+def _recs(own):
+    x=lambda d: os.path.join(own,"02_成果物","x",d)
+    return [{"ts":_now-60,"path":x("okiba"),"head":"T1"},{"ts":_now-5*3600,"path":x("okiba2"),"head":"T2"},
+            {"ts":_now-6*3600-120,"path":x("old"),"head":"T3"},"これはJSONではない行",{"ts":"x","path":"/tmp"},{"ts":_now-10,"path":"02_成果物/x/other"},
+            {"ts":_now+3600,"path":x("other")}]  # 壊れた行・相対パス・未来の時刻は許さない
+CKO=ck_owner("a",ng_allow=["^rm /tmp/ngck_ok","^git push","^kill 12345$","^gh pr create"],records=_recs)
+CX=lambda d,f="a.md": os.path.join(CKO,"02_成果物","x",d,f)
+CK_NAMES=["checker","ai-bunshin:checker","other-plugin:checker"]
+def ck_case(nm, tool, inp, at, want, own=None, **kw):
+    global fail
+    got=ck_run(own or CKO, tool, inp, at, **kw)
+    if got!=want: fail+=1; print("CK",nm,"agent_type=",at,"got",got,"want",want)
+# agent_type が無い・checker ではない・知らない値は、今のまま（何も足さない）
+for at in (None,"","ai-bunshin:maker","maker","foo:bar","checker-x","ai-bunshin:checkers",5):
+    for nm,tool,inp in [("置き場の外 Write",  "Write",{"file_path":CX("other")}),("Bash の外への書き込み","Bash",{"command":"echo a > "+CX("other","n.txt")})]:
+        ck_case("今のまま："+nm,tool,inp,at,"pass")
+for at in CK_NAMES:
+    # Write・Edit・MultiEdit・NotebookEdit
+    for tool,k in (("Write","file_path"),("Edit","file_path"),("MultiEdit","file_path"),("NotebookEdit","notebook_path")):
+        ck_case(tool+" 置き場の中",tool,{k:CX("okiba")},at,"pass")
+        ck_case(tool+" 置き場の外",tool,{k:CX("other")},at,"STOP")
+    ck_case("並べた2つの和（1つ目）","Write",{"file_path":CX("okiba")},at,"pass")
+    ck_case("並べた2つの和（2つ目）","Write",{"file_path":CX("okiba2")},at,"pass")
+    ck_case("6時間で切れる","Write",{"file_path":CX("old")},at,"STOP")
+    ck_case("記録に無い場所","Write",{"file_path":CX("other")},at,"STOP")
+    ck_case("未来の時刻の行は許さない","Write",{"file_path":CX("other")},at,"STOP")
+    ck_case("壊れた行・相対パスの行は許さない（本人のフォルダの中）","Write",{"file_path":os.path.join(CKO,"02_成果物","x","a.md")},at,"STOP")
+    ck_case("/tmp は書ける","Write",{"file_path":"/tmp/ngck_t460.md"},at,"pass")
+    ck_case("$TMPDIR は書ける","Write",{"file_path":os.path.join(CK_TMPD,"w.md")},at,"pass")
+    ck_case("相対パス（今いる場所は本人のフォルダ）の置き場の外","Write",{"file_path":"02_成果物/x/other/a.md"},at,"STOP")
+    ck_case(".. で置き場から出る","Write",{"file_path":os.path.join(CKO,"02_成果物","x","okiba","..","other","a.md")},at,"STOP")
+    ck_case("本人のフォルダの外（置き場に無い）","Write",{"file_path":os.path.expanduser("~/ngck_outside.md")},at,"STOP")
+    # Bash の書き込み
+    for nm,cmd,want in [
+        ("リダイレクト 置き場の中","echo a > "+CX("okiba","n.txt"),"pass"),
+        ("リダイレクト 置き場の外","echo a > "+CX("other","n.txt"),"STOP"),
+        ("2>/dev/null・2>&1 は書き込みに数えない","ls 02_成果物 2>/dev/null; ls 02_成果物 2>&1 | head","pass"),
+        ("リダイレクト /dev/null","echo a > /dev/null","pass"),
+        ("sed -i 置き場の中（スクリプトの文字列を先に数えない）","sed -i '' 's/a/b/' "+CX("okiba","n.txt"),"pass"),
+        ("sed -i -e 置き場の中","sed -i -e 's/a/b/' -e 's/c/d/' "+CX("okiba","n.txt"),"pass"),
+        ("sed -i 置き場の外","sed -i '' 's/a/b/' "+CX("other","n.txt"),"STOP"),
+        ("ヒアドキュメントで置き場へ","cat > "+CX("okiba","s.md")+" <<'EOF'\nhi\nEOF","pass"),
+        ("ヒアドキュメントで置き場の外へ","cat > "+CX("other","s.md")+" <<'EOF'\nhi\nEOF","STOP"),
+        ("tee 置き場の外","echo a | tee "+CX("other","t.md"),"STOP"),
+        ("cp 元は外・先は置き場","cp "+CX("other","a.md")+" "+CX("okiba","a.md"),"pass"),
+        ("cp 先が外","cp "+CX("okiba","a.md")+" "+CX("other","a.md"),"STOP"),
+        ("mkdir -p 置き場の中","mkdir -p "+CX("okiba","d1/d2"),"pass"),
+        ("mkdir -p 置き場の外","mkdir -p "+CX("other","d1"),"STOP"),
+        ("cd 置き場 && 相対で書く","cd "+CX("okiba","")+" && echo a > t.txt","pass"),
+        ("cd 外 && 相対で書く","cd "+CX("other","")+" && echo a > t.txt","STOP"),
+        ("python で外へ（引用符つきのパス）","python3 - <<'EOF'\nopen('"+CX("other","z.txt")+"','w').write('x')\nEOF","STOP"),
+        ("python で置き場へ","python3 - <<'EOF'\nopen('"+CX("okiba","z.txt")+"','w').write('x')\nEOF","pass"),
+        ("/tmp への書き込み","echo a > /tmp/ngck_t460b.txt","pass"),
+        ("読むだけ（cat・grep・ls・git status・git diff）","cat "+CX("other","a.md")+" | grep a; ls "+CX("other","")+"; git status; git diff","pass"),
+        ]:
+        ck_case("Bash："+nm,"Bash",{"command":cmd},at,want)
+    # リンクで置き場の外へ出る
+    lk=os.path.join(CKO,"02_成果物","x","okiba","近道")
+    if not os.path.lexists(lk): os.symlink(os.path.join(CKO,"02_成果物","x","other"),lk)
+    ck_case("置き場の中のリンクが外を指す（Write）","Write",{"file_path":os.path.join(lk,"a.md")},at,"STOP")
+    ck_case("置き場の中のリンクが外を指す（Bash）","Bash",{"command":"echo a > "+os.path.join(lk,"b.md")},at,"STOP")
+# ---- T460 実装B の直し（部下D の指摘1〜3・5・7）----
+OK=lambda f="n.txt": CX("okiba",f)
+OT=lambda f="n.txt": CX("other",f)
+for at in CK_NAMES:
+    # 1：変数・コマンド置換・cd のあと・今いる場所が置き場の中
+    for nm,cmd,want in [
+        ("変数に外への道を入れて書く（cd 置き場 のあと）","cd "+CX("okiba","")+" && D=../other; echo a > $D/f","STOP"),
+        ("$CLAUDE_PROJECT_DIR への書き込み","echo a > $CLAUDE_PROJECT_DIR/CLAUDE.md","STOP"),
+        ("cd $OLDPWD のあとの書き込み","cd "+CX("okiba","")+" && cd $OLDPWD && echo a > x.txt","STOP"),
+        ("cd $(…) のあとの書き込み","cd $(pwd) && echo a > x.txt","STOP"),
+        ("バッククォートの書き込み先","echo a > `echo "+OT("z")+"`","STOP"),
+        ("$(mktemp -d) への書き込み","echo a > $(mktemp -d)/x.md","STOP"),
+        ("$TMPDIR への書き込みは通る","echo a > $TMPDIR/x.md","pass"),
+        ("${TMPDIR} への書き込みは通る","echo a > ${TMPDIR}/x.md","pass"),
+        ("cd $TMPDIR のあとの書き込みは通る","cd $TMPDIR && echo a > t.txt","pass"),
+        ("cp の先が $TMPDIR","cp "+OK("a.md")+" $TMPDIR/a.md","pass"),
+        ("$TMPDIR/../ で外へ出る","echo a > $TMPDIR/../x.md","STOP"),
+        ("tee の先が変数","echo a | tee $OUT","STOP"),
+        # 2：sed・perl の台本の渡し方
+        ("sed -i -e'script' 置き場の外","sed -i -e's/a/b/' "+OT(),"STOP"),
+        ("sed -i -e'script' 置き場の中","sed -i -e's/a/b/' "+OK(),"pass"),
+        ("sed -i --expression='script' 外","sed -i --expression='s/a/b/' "+OT(),"STOP"),
+        ("sed -i --expression=script 中","sed -i --expression='s/a/b/' "+OK(),"pass"),
+        ("sed -i -es/a/b/ 外","sed -i -es/a/b/ "+OT(),"STOP"),
+        ("sed -i --file=x.sed 外","sed -i --file=x.sed "+OT(),"STOP"),
+        ("sed -i --file=x.sed 中","sed -i --file=x.sed "+OK(),"pass"),
+        ("sed -i -f x.sed 外","sed -i -f x.sed "+OT(),"STOP"),
+        ("perl -i.bak -pe'script' 外","perl -i.bak -pe's/a/b/' "+OT(),"STOP"),
+        ("perl -i.bak -pe'script' 中","perl -i.bak -pe's/a/b/' "+OK(),"pass"),
+        ("perl -pi -e 'script' 外","perl -pi -e 's/a/b/' "+OT(),"STOP"),
+        ("perl -pi -e 'script' 中","perl -pi -e 's/a/b/' "+OK(),"pass"),
+        ("sed -i -e a -e b 外","sed -i -e 's/a/b/' -e 's/c/d/' "+OT(),"STOP"),
+        # 3：git（読むだけだけ通す）
+        ("git status","git status","pass"),("git diff","git diff","pass"),("git diff HEAD -- x","git diff HEAD -- x","pass"),("git log","git log --oneline -5","pass"),
+        ("git show","git show HEAD","pass"),("git blame","git blame x","pass"),("git rev-parse","git rev-parse HEAD","pass"),("git ls-files","git ls-files","pass"),
+        ("git branch（一覧）","git branch","pass"),("git branch -a","git branch -a -v","pass"),("git worktree list","git worktree list","pass"),
+        ("git grep","git grep foo","pass"),("git cat-file","git cat-file -p HEAD","pass"),("git -C で読むだけ","git -C "+CX("other","")+" status","pass"),
+        ("git stash","git stash","STOP"),("git checkout main","git checkout main","STOP"),("git apply","git apply x.patch","STOP"),("git reset","git reset HEAD~1","STOP"),
+        ("git cherry-pick","git cherry-pick abc","STOP"),("git merge","git merge x","STOP"),("git pull","git pull","STOP"),("git add","git add .","STOP"),
+        ("git commit","git commit -m x","STOP"),("git branch 新しい名前","git branch newbranch","STOP"),("git branch -d","git branch -d x","STOP"),
+        ("git worktree add","git worktree add ../w x","STOP"),("git diff --output","git diff --output="+OT("d.txt"),"STOP"),
+        ("git show --output","git show HEAD --output "+OT("d.txt"),"STOP"),("git diff --ext-diff","git diff --ext-diff","STOP"),
+        ("git -C 外 checkout","git -C "+CX("other","")+" checkout x","STOP"),
+        ("/tmp の作業用コピーの中の git は何でも","cd /tmp && git stash","pass"),("git -C /tmp/x checkout","git -C /tmp/ngck_clone checkout abc","pass"),
+        ("git clone を /tmp へ","git clone https://example.invalid/y.git /tmp/ngck_clone","pass"),
+        ("git clone を外へ","git clone https://example.invalid/y.git "+CX("other","w"),"STOP"),
+        # 3：ほかの出力の先
+        ("tar czf 外","tar czf "+OT("a.tgz")+" x","STOP"),("tar czf 中","tar czf "+OK("a.tgz")+" x","pass"),("tar -czf 外","tar -czf "+OT("a.tgz")+" x","STOP"),
+        ("tar -cf /tmp","tar -cf /tmp/ngck_a.tar x","pass"),("tar tf（読むだけ）","tar tf x.tar","pass"),("tar --create --file= 外","tar --create --file="+OT("a.tar")+" x","STOP"),
+        ("zip 外","zip "+OT("a.zip")+" x","STOP"),("zip 中","zip -r "+OK("a.zip")+" x","pass"),
+        ("sort -o 外","sort -o "+OT("s")+" x","STOP"),("sort --output= 外","sort --output="+OT("s")+" x","STOP"),("sort -o 中","sort -o "+OK("s")+" x","pass"),
+        ("split 外の接頭辞","split -l 10 x "+OT("p_"),"STOP"),("split 接頭辞なし（今いる場所に x*）","split -l 10 x","STOP"),("split 中","split -l 10 x "+OK("p_"),"pass"),
+        ("gzip 外","gzip "+OT("a.md"),"STOP"),("gzip -c は標準出力","gzip -c "+OT("a.md")+" > "+OK("a.gz"),"pass"),("gunzip 外","gunzip "+OT("a.gz"),"STOP"),
+        ("sed s///w 外","sed -n 's/a/b/w "+OT("o")+"' x","STOP"),("sed w コマンド 外","sed 'w "+OT("o")+"' x","STOP"),("sed s///w 中","sed -n 's/a/b/w "+OK("o")+"' x","pass"),
+        ("sed -n（読むだけ）","sed -n '1,5p' x","pass"),("sed -n で w の字を含む検索","sed -n '/words/p' x","pass"),
+        ("awk のリダイレクト 外","awk '{print > \""+OT("o")+"\"}' x","STOP"),("awk のリダイレクト 中","awk '{print > \""+OK("o")+"\"}' x","pass"),
+        ("awk 標準出力のリダイレクト 中","awk '{print $1}' x > "+OK("o"),"pass"),("awk 読むだけ","awk '{print $1}' x","pass"),
+        ]:
+        ck_case("Bash(直し)："+nm,"Bash",{"command":cmd},at,want)
+    # 今いる場所が置き場の中（cwd＝置き場）
+    for nm,cmd,want in [("cwd 置き場：相対で書く","echo a > t.txt","pass"),("cwd 置き場：変数で外へ","D=../other; echo a > $D/f","STOP"),
+                        ("cwd 置き場：.. で外へ","echo a > ../other/f","STOP"),("cwd 置き場：cd .. のあと","cd .. && echo a > t.txt","STOP"),
+                        ("cwd 置き場：cd $OLDPWD","cd $OLDPWD && echo a > t.txt","STOP")]:
+        ck_case("Bash(直し)："+nm,"Bash",{"command":cmd},at,want,cwd=CX("okiba",""))
+    # 5：読み切れない長いコマンド（M4）・NUL・Edit/Write の NFC（M7）
+    ck_case("読み切れない長いコマンド（書き込みの語あり）","Bash",{"command":"echo "+"a "*3200+"> "+OT("long.txt")},at,"STOP")
+    ck_case("NUL を含むコマンド","Bash",{"command":"echo a\x00b > "+OK("nul.txt")},at,"STOP")
+# ---- T460 実装B の最後の直し（部下D の再確認 1〜5）----
+GT="/tmp/ngck_clone"
+for at in CK_NAMES:
+    for nm,cmd,want in [
+        # 1：/tmp の中でも止める git（付け替え・差し込み）
+        ("git -C /tmp --work-tree=外","git -C "+GT+" --work-tree="+CX("other","")+" checkout x","STOP"),
+        ("git --work-tree=外 の status","git -C "+GT+" --work-tree="+CX("other","")+" status","STOP"),
+        ("git --git-dir=","git --git-dir="+GT+"/.git status","STOP"),
+        ("git --git-dir 空白区切り","git --git-dir "+GT+"/.git log","STOP"),
+        ("git -c core.fsmonitor","git -C "+GT+" -c core.fsmonitor=/bin/x status","STOP"),
+        ("git -c diff.external","git -C "+GT+" -c diff.external=/bin/x diff","STOP"),
+        ("git -ccore.pager=","git -C "+GT+" -ccore.pager=x log","STOP"),
+        ("git --exec-path","git --exec-path=/tmp/x status","STOP"),
+        ("git clone --separate-git-dir","git clone --separate-git-dir="+CX("other","g")+" https://example.invalid/y.git /tmp/ngck_clone2","STOP"),
+        ("git clone -c","git clone -c core.fsmonitor=x https://example.invalid/y.git /tmp/ngck_clone2","STOP"),
+        ("GIT_DIR= の前置き","GIT_DIR="+GT+"/.git git status","STOP"),
+        ("GIT_WORK_TREE= の前置き","GIT_WORK_TREE="+CX("other","")+" git -C "+GT+" checkout x","STOP"),
+        ("export GIT_DIR=","export GIT_DIR=/tmp/x; git status","STOP"),
+        ("env GIT_DIR=","env GIT_DIR=/tmp/x git log","STOP"),
+        ("git log -c は読むだけ（-c の別の意味）","git log -c","pass"),
+        ("git -C /tmp の通常の書き換えは今どおり通る","git -C "+GT+" checkout abc","pass"),
+        # 2：読むだけの git
+        ("git describe","git describe --tags","pass"),("git rev-list","git rev-list --count HEAD","pass"),("git ls-tree","git ls-tree -r HEAD","pass"),
+        ("git merge-base","git merge-base main HEAD","pass"),("git show-ref","git show-ref --heads","pass"),("git for-each-ref","git for-each-ref --format=%(refname)","pass"),
+        ("git shortlog","git shortlog -sn","pass"),("git stash list","git stash list","pass"),("git tag -l","git tag -l 'v*'","pass"),("git tag --list","git tag --list","pass"),
+        ("git remote -v","git remote -v","pass"),("git config --get","git config --get user.name","pass"),("git config --list","git config --list","pass"),
+        ("git diff --no-index（--output なし）","git diff --no-index a b","pass"),
+        ("git diff --no-index --output","git diff --no-index --output="+OT("d")+" a b","STOP"),
+        ("git stash（list 以外）","git stash drop","STOP"),("git stash pop","git stash pop","STOP"),("git tag 新しい名前","git tag v1","STOP"),("git tag -d","git tag -d v1","STOP"),
+        ("git remote add","git remote add x https://example.invalid/y.git","STOP"),("git config 書き込み","git config user.name x","STOP"),("git config --unset","git config --unset x","STOP"),
+        ("git config --get と --add","git config --get x --add y","STOP"),("git grep -O","git grep -Ocmd foo","STOP"),
+        # 3：$TMPDIR の置き換えは $TMPDIR・${TMPDIR} だけ
+        ("$TMPDIR_foo は置き換えない","echo a > $TMPDIR_foo/x","STOP"),
+        ("TMPDIR= を書き換えてから $TMPDIR","TMPDIR="+OT("")+"; echo a > $TMPDIR/f","STOP"),
+        ("export TMPDIR=","export TMPDIR="+OT("")+" && echo a > $TMPDIR/f","STOP"),
+        ("env TMPDIR=","env TMPDIR="+OT("")+" sh -c 'echo a > $TMPDIR/f'","STOP"),
+        ("${TMPDIR:-x} は読み切れない","echo a > ${TMPDIR:-/x}/f","STOP"),
+        # 4：書き込みの無いコマンドは、cd の先の変数で止めない
+        ("cd $X のあとは読むだけ","cd $X && ls","pass"),("cd $X のあとに git status","cd $X && git status","pass"),
+        ("cd $X のあとに cat | grep","cd $X && cat a | grep b","pass"),
+        ("cd $X のあとに書き込み","cd $X && echo a > "+OK("n.txt"),"STOP"),("cd $X のあとに書き込み（相対）","cd $X && echo a > t.txt","STOP"),
+        ("cd $X のあとに /tmp の git の書き換え","cd $X && git -C "+GT+" checkout abc","STOP"),
+        ("cd $(…) のあとは読むだけ","cd $(pwd) && ls","pass"),
+        ]:
+        ck_case("Bash(最後の直し)："+nm,"Bash",{"command":cmd},at,want)
+    # 3：TMPDIR が未設定のとき、$TMPDIR を使う書き込みは止める
+    ck_case("$TMPDIR 未設定","Bash",{"command":"echo a > $TMPDIR/x.md"},at,"STOP",extra_env={"TMPDIR":None})
+    ck_case("TMPDIR 未設定でも $TMPDIR を使わない書き込みは通る","Bash",{"command":"echo a > "+OK("n.txt")},at,"pass",extra_env={"TMPDIR":None})
+    # 5：スクリプトを分けられない形（unsure）だけが効く入力：sed -i -E+ …（+ は見たことのない文字）。unsure なら、スクリプトも相手に数えるので今いる場所（本人のフォルダ）の相対になって止まる
+    ck_case("sed の見たことのない形（スクリプトも相手に数える）","Bash",{"command":"sed -i -E+ 's/a/b/' "+OK("n.txt")},at,"STOP")
+    ck_case("sed の通常の形は、相手だけ数える","Bash",{"command":"sed -i -E 's/a/b/' "+OK("n.txt")},at,"pass")
+# NFC（M7）：記録は NFC。NFD の名前で書いても同じ場所として通し、別の場所は止める
+CKO4=ck_owner("d",records=lambda own:[{"ts":_now-30,"path":unicodedata.normalize("NFC",os.path.join(own,"02_成果物","x","ばび確かめ"))},
+                                      {"ts":_now-30,"path":unicodedata.normalize("NFD",os.path.join(own,"02_成果物","x","がぎ確かめ"))}])  # 記録が NFD の形でも（手で足した行）同じ場所として読む
+for at in CK_NAMES:
+    base4=os.path.join(CKO4,"02_成果物","x")
+    for tool,k in (("Write","file_path"),("Edit","file_path")):
+        ck_case(tool+" NFD の名前で置き場の中",tool,{k:unicodedata.normalize("NFD",os.path.join(base4,"ばび確かめ","a.md"))},at,"pass",own=CKO4)
+        ck_case(tool+" NFC の名前で置き場の中",tool,{k:unicodedata.normalize("NFC",os.path.join(base4,"ばび確かめ","a.md"))},at,"pass",own=CKO4)
+        ck_case(tool+" 別の名前は止める",tool,{k:unicodedata.normalize("NFD",os.path.join(base4,"ばび別","a.md"))},at,"STOP",own=CKO4)
+    for tool,k in (("Write","file_path"),("Edit","file_path")):
+        ck_case(tool+" 記録が NFD・書く先が NFC",tool,{k:unicodedata.normalize("NFC",os.path.join(base4,"がぎ確かめ","a.md"))},at,"pass",own=CKO4)
+        ck_case(tool+" 記録が NFD・書く先が NFD",tool,{k:unicodedata.normalize("NFD",os.path.join(base4,"がぎ確かめ","a.md"))},at,"pass",own=CKO4)
+    ck_case("Bash NFD の名前で置き場の中","Bash",{"command":"echo a > "+unicodedata.normalize("NFD",os.path.join(base4,"ばび確かめ","b.md"))},at,"pass",own=CKO4)
+# 本人の許可する例外（ng_allow）は、checker には削除・プロセスの停止の形だけ当てる（R12）
+for at,cmd,want in [(None,"rm /tmp/ngck_ok1","pass"),("checker","rm /tmp/ngck_ok1","pass"),("ai-bunshin:checker","rm /tmp/ngck_ok1","pass"),
+                    ("checker","rm /tmp/ngck_notok","STOP"),(None,"rm /tmp/ngck_notok","STOP"),
+                    ("checker","kill 12345","pass"),(None,"kill 12345","pass"),("checker","kill 999","STOP"),
+                    (None,"git push","pass"),("ai-bunshin:maker","git push","pass"),("checker","git push","STOP"),("ai-bunshin:checker","git push","STOP"),
+                    (None,"gh pr create","pass"),("checker","gh pr create","STOP"),("ai-bunshin:checker","gh pr create","STOP")]:
+    ck_case("ng_allow："+cmd,"Bash",{"command":cmd},at,want)
+# 記録が無い本人のフォルダ：/tmp だけ書ける
+CKO2=ck_owner("b")
+ck_case("記録なし：置き場の外","Write",{"file_path":os.path.join(CKO2,"02_成果物","x","okiba","a.md")},"checker","STOP",own=CKO2)
+ck_case("記録なし：/tmp","Write",{"file_path":"/tmp/ngck_t460c.md"},"checker","pass",own=CKO2)
+# 今の判定は変わらない：checker でも保護している先・削除は、置き場の中でも止める
+CKO3=ck_owner("c",records=lambda own:[{"ts":_now,"path":own}])  # 本人のフォルダそのものを置き場にされても、今の保護は残る
+for tool,inp in [("Write",{"file_path":os.path.join(CKO3,".claude","settings.json")}),("Write",{"file_path":os.path.join(CKO3,"03_インプット","x.csv")}),
+                 ("Bash",{"command":"rm "+os.path.join(CKO3,"02_成果物","x","okiba","a.md")})]:
+    ck_case("今の保護は残る："+list(inp.values())[0].replace(CKO3,"<R>"),tool,inp,"checker","STOP",own=CKO3)
+# ng_log に agent_type つきで残る（通した書き込みも、止めたものも。自動実行の事後の守り）
+ck_run(CKO,"Write",{"file_path":CX("okiba","log1.md")},"ai-bunshin:checker")
+ck_run(CKO,"Write",{"file_path":CX("other","log2.md")},"ai-bunshin:checker")
+logl=[json.loads(x) for x in open(os.path.join(CKO,"00_タスク管理","data","ng_log.jsonl"),encoding="utf-8")]
+passed=[x for x in logl if x.get("label")=="確かめる人の書き込み（通した）" and x["target"].endswith("okiba/log1.md")]
+denied=[x for x in logl if x["target"].endswith("other/log2.md")]
+if not (passed and passed[-1].get("agent_type")=="ai-bunshin:checker"): fail+=1; print("CK ng_log に通した書き込みが agent_type つきで残らない")
+if not (denied and denied[-1].get("agent_type")=="ai-bunshin:checker" and "結果の置き場" in denied[-1]["label"]): fail+=1; print("CK ng_log に止めた書き込みが agent_type つきで残らない")
+if any("agent_type" in x for x in logl if x["target"].startswith("rm /tmp/ngck_notok") and x.get("tool")=="Bash" and False): pass
+# agent_type が無いときの deny の記録には agent_type を入れない（今の記録のまま）
+ck_run(CKO,"Bash",{"command":"rm /tmp/ngck_notok2"},None)
+logl=[json.loads(x) for x in open(os.path.join(CKO,"00_タスク管理","data","ng_log.jsonl"),encoding="utf-8")]
+if any("agent_type" in x for x in logl if x["target"]=="rm /tmp/ngck_notok2"): fail+=1; print("CK agent_type が無いのに ng_log に agent_type が入った")
 json.dump({},open(os.path.join(R,"設定","config.json"),"w"))
 print(f"失敗 {fail} 件"); sys.exit(1 if fail else 0)

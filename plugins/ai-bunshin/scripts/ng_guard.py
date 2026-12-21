@@ -79,6 +79,7 @@ import re
 import shlex
 import stat
 import sys
+import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -170,7 +171,11 @@ BASH_RULES = [
     ("インストール", B + r"(?:brew|pip3?|npm|pnpm|yarn|gem)\s+(?:install|i|ci|add|uninstall|remove|publish)(?=$|[\s;&|)`'\"])"),
     ("インストール", r"\bpython3?\s+-m\s+pip\s+(?:install|uninstall)\b"),
     ("外部送信", cmd(r"curl|wget|scp|sftp|rsync|ssh|nc|ncat|telnet|ftp|mail|sendmail|mutt|swaks")),
-    ("外部送信・公開", B + r"gh\s+(?:pr|issue|release|gist|api|repo)\b"),
+    ("外部送信・公開", B + r"gh\s+(?:release|gist|api|repo)\b"),
+    # gh pr・gh issue は、読むだけの下の道（一覧と中身を見る）だけ通す。それ以外・道が読めない形は止める（T432）。
+    # 道のあとは空白か行末か区切りのみ（list-x・list.x は止める）。道の前の空白は半角・タブだけ（改行をまたいだ形は止める）
+    ("外部送信・公開", B + r"gh\s+pr\b(?![ \t]+(?:list|view|diff|checks|status)" + E + ")"),
+    ("外部送信・公開", B + r"gh\s+issue\b(?![ \t]+(?:list|view|status)" + E + ")"),
     ("外部送信", B + r"open\b[^\n;&|]*(?:mailto:|https?://|-a\s+[\"']?Mail\b)"),
     ("シェルへの受け渡し", r"\|\s*(?:(?:/[\w.-]+)+/)?(?:ba|z)?sh(?=$|[\s;&|)])"),
     ("シェルへの受け渡し", r"\$\(\s*(?:echo|printf)\s+[\"']?(?:rm|kill|curl|sudo)\b"),
@@ -2457,8 +2462,10 @@ def deny(label, what, root, tool=None):
     try:
         if log is not None and log.parent.exists():
             with log.open("a", encoding="utf-8") as f:
-                f.write(json.dumps({"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "tool": tool,
-                                    "label": label, "target": what[:500]}, ensure_ascii=False) + "\n")
+                rec = {"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "tool": tool, "label": label, "target": what[:500]}
+                if isinstance(_SEEN.get("agent_type"), str) and _SEEN["agent_type"]:
+                    rec["agent_type"] = _SEEN["agent_type"]  # 部下の中の操作なら、どの部下か（T460 5章。自動実行の事後の守り）
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
         pass
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -2663,7 +2670,7 @@ def legacy_decision(payload, root_new):
         _set_flags(L)
 
 
-def judge(payload):
+def _judge_base(payload):
     """新しい判定（構造で読む）と、前の版の判定を重ねる。どちらかが止めれば止める（前の版は R1〜R4 の通す側を除く）。"""
     res = judge_new(payload)
     if res is not None and res[0] == "deny":
@@ -2673,6 +2680,399 @@ def judge(payload):
         label, what, log_root = old
         return "deny", label, what, log_root
     return res
+
+
+# ---- 確かめる人（checker）の縛り（T460 設計 v9 の5章・D20）----
+# agent_type が checker か …:checker のときだけ、いまの判定のあとに次を足す。agent_type が無い・知らない値は今のまま（何も足さない）。
+# ① 書き込みの先（Edit・Write・MultiEdit・NotebookEdit と Bash の書き込み）が、「00_タスク管理/data/checker_paths.jsonl の
+#    6時間以内の行のパスの和」と一時の場所（/tmp・$TMPDIR）の外なら止める。記録は scripts/skill_guard.py（Agent への PreToolUse）が足す
+# ② 本人の許可する例外（ng_allow）は、削除・プロセスの停止の形だけ当てる（R12）。push・マージ・migrate などは当てない
+# ③ 通した書き込みの先は、agent_type つきで ng_log.jsonl に残す（自動実行では指紋が取れないので、指揮官がこれを見る）
+CHECKER_PATHS_REL = ("00_タスク管理", "data", "checker_paths.jsonl")
+CHECKER_RECENT_SEC = 6 * 3600  # skill_guard.py と同じ
+CHECKER_LABEL = "確かめる人（checker）の書き込み先が、指示書の「結果の置き場」と一時の場所（/tmp）の外"
+CHECKER_UNREADABLE_LABEL = "確かめる人（checker）のコマンドが読み切れない（書き込みの先を確かめられない）"
+CHECKER_ALLOW_LABELS = ("削除", "プロセスの停止")  # ng_allow を当ててよい形（R12）。完全一致（「削除・書き換え（git）」＝git push などは含めない）
+CHECKER_ALLOW_PREFIXES = ("スクリプト経由の削除",)
+NULL_SINKS = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty")
+
+
+def is_checker(agent_type):
+    return isinstance(agent_type, str) and (agent_type == "checker" or agent_type.endswith(":checker"))
+
+
+def _real_nfc(p):
+    try:
+        return nfc(fast_realpath(fast_abspath(p)))
+    except (OSError, ValueError):
+        return nfc(os.path.realpath(p))
+
+
+def checker_roots(root, now=None):
+    """checker が書いてよい場所（実体のパス）：記録の6時間以内の行のパスの和と、/tmp・$TMPDIR。"""
+    now = time.time() if now is None else now
+    out = {_real_nfc("/tmp")}
+    tmp = os.environ.get("TMPDIR")
+    if tmp:
+        out.add(_real_nfc(tmp))
+    try:
+        import tempfile
+        out.add(_real_nfc(tempfile.gettempdir()))
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(str(root), *CHECKER_PATHS_REL), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                    ts, path = float(rec["ts"]), rec["path"]
+                except (ValueError, KeyError, TypeError):
+                    continue  # 読めない行は無かったことにする（許す側を広げない）
+                if isinstance(path, str) and os.path.isabs(path) and 0 <= now - ts <= CHECKER_RECENT_SEC:
+                    out.add(_real_nfc(path))
+    except OSError:
+        pass
+    return out
+
+
+def _inplace_files(args):
+    """sed -i・perl -i・ruby -i の書き換える相手のファイル。スクリプトの文字列は除く（write_targets はスクリプトも先に数えるので、
+    台本を sed -i で直す普通の使い方が止まってしまう）。スクリプトの渡し方：-e X・-eX・-es/a/b/・-pe X・-pes/a/b/・--expression X・
+    --expression=X・-f X・-fX・--file X・--file=X。-i のあとの文字は拡張子（-i.bak・-ie・-pie）。
+    スクリプトを分けられなかった形（見たことのない文字が混じる）は、すべての語を相手に数える（止める側）。"""
+    files, skip, from_opt, unsure = [], False, False, False
+    for x in args:
+        if skip:
+            skip = False
+            continue
+        if x in ("-e", "-f", "--expression", "--file"):
+            from_opt, skip = True, True
+        elif x.startswith(("--expression=", "--file=")):
+            from_opt = True
+        elif x.startswith("--"):
+            continue
+        elif x.startswith("-") and x != "-":
+            for k, c in enumerate(x[1:], 1):
+                if c == "i":
+                    break  # 残りは拡張子
+                if c in "ef":
+                    from_opt = True
+                    skip = (k == len(x) - 1)  # 語尾が e・f なら次の語がスクリプト。続きがあればそれがスクリプト
+                    break
+                if not c.isalnum():
+                    unsure = True
+                    break
+        elif x:
+            files.append(x)
+    if unsure:
+        return [x for x in args if x and not x.startswith("-")]
+    return files if from_opt else files[1:]
+
+
+GIT_READ_ONLY = {"status", "diff", "log", "show", "blame", "rev-parse", "ls-files", "grep", "cat-file",
+                 "describe", "rev-list", "ls-tree", "merge-base", "show-ref", "for-each-ref", "shortlog"}
+GIT_BRANCH_FLAGS = {"-a", "-r", "-v", "-vv", "-l", "--list", "--show-current", "--all", "--remotes", "--verbose", "--no-color", "--color"}
+GIT_BRANCH_PREFIXES = ("--sort=", "--format=", "--contains=", "--no-contains=", "--merged=", "--no-merged=", "--points-at=", "--abbrev=")
+GIT_TAG_FLAGS = {"-l", "--list", "-n", "-i", "--ignore-case", "--no-color", "--color", "--column", "--no-column"}
+GIT_CONFIG_GET = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"}
+GIT_CONFIG_FLAGS = GIT_CONFIG_GET | {"--local", "--global", "--system", "--worktree", "--show-origin", "--show-scope", "--name-only", "-z", "--null", "--includes", "--no-includes", "--type=bool", "--bool", "--int"}
+# どこで使っても止める git の形：作業ツリー・.git の付け替え、設定の差し込み、実行ファイルの場所、前置きの環境変数
+GIT_ANYWHERE_BAD_OPTS = ("--work-tree", "--git-dir", "--exec-path", "--separate-git-dir", "--config", "--upload-pack", "--template", "--receive-pack", "--exec")
+GIT_ENV_ASSIGN = re.compile(r"(?<![A-Za-z0-9_])GIT_[A-Z0-9_]+=")
+
+
+def _git_parts(p):
+    """git のコマンドの (サブコマンド, そのあとの語, 今いる場所, 最初のサブコマンドの前に付いた語)。-C は今いる場所に反映する。"""
+    a, cwd, k, sub, pre = p.args, p.cwd, 0, "", []
+    while k < len(a):
+        x = a[k]
+        if x == "-C" and k + 1 < len(a):
+            d = os.path.expanduser(a[k + 1])
+            cwd = d if os.path.isabs(d) else os.path.join(cwd, d)
+            pre += [x, a[k + 1]]
+            k += 2
+        elif x in ("-c", "--git-dir", "--work-tree", "--namespace") and k + 1 < len(a):
+            pre += [x, a[k + 1]]
+            k += 2
+        elif x.startswith("-"):
+            pre.append(x)
+            k += 1
+        else:
+            sub = x
+            break
+    return sub, a[k + 1:], cwd, pre
+
+
+def _git_bad_anywhere(pre, rest, sub=""):
+    """どこで使っても止める git の形（/tmp の中でも）：-c・--git-dir・--work-tree・--exec-path などの付け替え・差し込み。
+    -c はサブコマンドの前（設定の差し込み）と clone のあと（git clone -c）だけ。git log -c などは読むだけなので止めない。"""
+    for x in pre:
+        if x == "-c" or (x.startswith("-c") and "=" in x and x[2:3].isalpha()):
+            return True
+    if sub == "clone" and any(x == "-c" or x.startswith("-c") and "=" in x and x[2:3].isalpha() for x in rest):
+        return True
+    return any(x.startswith(GIT_ANYWHERE_BAD_OPTS) for x in list(pre) + list(rest))
+
+
+def _git_read_only(sub, rest):
+    """読むだけの git か（全体一致。ここにない書き換え系・知らないサブコマンドは読むだけとみなさない）。"""
+    bad = tuple(b for b in GIT_BAD_LONG if not (sub == "diff" and b == "--no-index"))  # diff --no-index は --output が無ければ読むだけ
+    if any(x.startswith(bad) for x in rest):
+        return False
+    if sub == "grep" and any(x.startswith("-O") for x in rest):
+        return False  # -O<コマンド> はコマンドを動かす
+    if sub == "":
+        return True  # git --version・git --help
+    if sub in GIT_READ_ONLY:
+        return True
+    if sub == "branch":
+        listing = any(x in ("-l", "--list") for x in rest)
+        return all(x in GIT_BRANCH_FLAGS or x.startswith(GIT_BRANCH_PREFIXES) or (listing and not x.startswith("-")) for x in rest)
+    if sub == "tag":
+        listing = any(x in ("-l", "--list") for x in rest)
+        return listing and all(x in GIT_TAG_FLAGS or x.startswith(("--sort=", "--format=", "--contains=", "--merged=", "--no-merged=", "--points-at=")) or not x.startswith("-") for x in rest)
+    if sub == "worktree":
+        pos = [x for x in rest if not x.startswith("-")]
+        return pos[:1] == ["list"] and all(x in ("list", "--porcelain", "-z", "--verbose", "-v") for x in rest)
+    if sub == "stash":
+        return rest[:1] == ["list"] and all(x == "list" or x.startswith("-") or x.startswith("stash@") for x in rest) and not any(x.startswith(GIT_BAD_LONG) for x in rest)
+    if sub == "remote":
+        return rest in ([], ["-v"], ["--verbose"]) or (len(rest) == 2 and rest[0] == "get-url" and not rest[1].startswith("-"))
+    if sub == "config":
+        return any(x in GIT_CONFIG_GET for x in rest) and all(x in GIT_CONFIG_FLAGS or not x.startswith("-") for x in rest)
+    return False
+
+
+SED_W_FLAG = re.compile(r"s(.)(?:(?!\1).)*\1(?:(?!\1).)*\1[gpIiMmeE0-9]*[wW][ \t]*([^\s;}]+)")
+SED_W_CMD = re.compile(r"(?:^|[;{}\n]|[0-9$/])[ \t]*[wW][ \t]+([^\s;}]+)")
+AWK_REDIR = re.compile(r">{1,2}[ \t]*\"([^\"\n]+)\"")
+ZIP_VALUE_OPTS = {"-b", "-n", "-t", "-tt", "-P", "-O", "-x", "-i", "-z", "-fz", "-ll"}
+
+
+def checker_extra_targets(p):
+    """write_targets が数えていない「出力の先」（tar c・zip・sort -o・split・gzip 系・sed の w・awk のリダイレクト・git clone）と、
+    読むだけでない git。(出力の先のリスト [(文字列, 基準の場所)], 止める git か, 書き換える git か)。node -e・python -c など読めない台本の中は見ない。"""
+    c, a, base = p.cmd, p.args, p.cwd
+    out, bad_git, git_writes = [], False, False
+    na = _nonopt(a)
+    if c in ("tar", "bsdtar", "gtar"):
+        flags = "".join(x.lstrip("-") for x in a if re.match(r"^-[A-Za-z]+$", x))
+        if a and re.match(r"^[A-Za-z]+$", a[0]):
+            flags += a[0]
+        fval = _opt_value(a, ("-f",), ("--file",))
+        if fval is None and "f" in flags:  # czf out.tgz・-czf out.tgz：まとまりのあとの語
+            for k, x in enumerate(a):
+                if re.match(r"^-?[A-Za-z]*f[A-Za-z]*$", x) and (x.startswith("-") or k == 0) and k + 1 < len(a):
+                    fval = a[k + 1]
+                    break
+        if any(ch in flags for ch in "cru") or any(x in ("--create", "--append", "--update") for x in a):
+            out.append(fval if fval else "")
+            if fval == "-":
+                out.pop()
+    elif c == "zip":
+        i, vals = 0, []
+        while i < len(a):
+            x = a[i]
+            if x in ZIP_VALUE_OPTS:
+                i += 2
+                continue
+            if x.startswith("-") and x != "-":
+                i += 1
+                continue
+            vals.append(x)
+            i += 1
+        if vals and vals[0] != "-":
+            out.append(vals[0])
+    elif c == "sort":
+        v = _opt_value(a, ("-o",), ("--output",))
+        if v:
+            out.append(v)
+    elif c == "split":
+        pos, i = [], 0
+        while i < len(a):
+            if a[i] in ("-l", "-b", "-C", "-n", "-a", "-t", "--lines", "--bytes", "--number", "--suffix-length", "--additional-suffix"):
+                i += 2
+                continue
+            if not a[i].startswith("-") or a[i] == "-":
+                pos.append(a[i])
+            i += 1
+        out.append(pos[1] if len(pos) >= 2 else "x")
+    elif c in ("gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzstd", "compress", "uncompress"):
+        if not any(x in ("-c", "--stdout", "--to-stdout", "-l", "--list", "-t", "--test") for x in a):
+            out += na
+    elif c == "sed":
+        scripts, k = [], 0
+        while k < len(a):
+            if a[k] in ("-e", "--expression") and k + 1 < len(a):
+                scripts.append(a[k + 1])
+                k += 2
+                continue
+            if a[k].startswith("--expression="):
+                scripts.append(a[k].split("=", 1)[1])
+            elif re.match(r"^-[A-Za-z]*e.+", a[k]) and not a[k].startswith("--"):
+                scripts.append(re.sub(r"^-[A-Za-z]*?e", "", a[k], count=1))
+            k += 1
+        if not scripts and na:
+            scripts = [na[0]]
+        for sc in scripts:
+            out += [m.group(2) for m in SED_W_FLAG.finditer(sc)] + [m.group(1) for m in SED_W_CMD.finditer(sc)]
+    elif c in ("awk", "gawk", "mawk", "nawk"):
+        for x in a:
+            out += AWK_REDIR.findall(x)
+        if "inplace" in a:
+            out += na[1:]
+    elif c == "git":
+        sub, rest, gcwd, gpre = _git_parts(p)
+        if _git_bad_anywhere(gpre, rest, sub) or any(GIT_ENV_ASSIGN.match(w) for w in p.words):
+            bad_git = True
+        elif sub == "clone":
+            pos = [x for x in rest if not x.startswith("-")]
+            if len(pos) >= 2:
+                out.append(pos[1])
+            elif pos:
+                nm = os.path.basename(pos[0].rstrip("/"))
+                out.append((nm[:-4] if nm.endswith(".git") else nm) or ".")
+            base = gcwd
+            git_writes = True
+        elif not _git_read_only(sub, rest):
+            # 書き換える git。作業用コピー（/tmp・$TMPDIR の中）の中なら何でもよい。そうでなければ止める
+            if not any(is_under(_real_nfc(gcwd), r) for r in temp_roots()):
+                bad_git = True
+            git_writes = True
+    return [(t, base) for t in out if t], bad_git, git_writes
+
+
+def temp_roots():
+    out = {_real_nfc("/tmp")}
+    tmp = os.environ.get("TMPDIR")
+    if tmp:
+        out.add(_real_nfc(tmp))
+    try:
+        import tempfile
+        out.add(_real_nfc(tempfile.gettempdir()))
+    except Exception:
+        pass
+    return out
+
+
+CHECKER_GIT_LABEL = ("確かめる人（checker）の git は、読むだけのもの（status・diff・log・show・blame・describe・rev-list など）か、/tmp の作業用コピーの中だけ。"
+                     "-c・--git-dir・--work-tree・--exec-path・GIT_DIR= などの付け替えは /tmp の中でも使えない")
+CHECKER_VAR_LABEL = "確かめる人（checker）の書き込み先か cd の行き先に変数・コマンド置換（$・`）があり、行き先を読み切れない（$TMPDIR だけは使える）"
+CHECKER_NUL_LABEL = "確かめる人（checker）のコマンドに NUL（\\x00）が含まれている"
+
+
+TMPDIR_REF = re.compile(r"\$(?:\{TMPDIR\}|TMPDIR(?![A-Za-z0-9_]))")
+TMPDIR_ASSIGN = re.compile(r"(?<![A-Za-z0-9_])TMPDIR=")
+CHECKER_TMPDIR_LABEL = "確かめる人（checker）のコマンドで TMPDIR を書き換えている（$TMPDIR の行き先を変えられない）"
+
+
+def _has_var(t):
+    return "$" in t or "`" in t
+
+
+def checker_write_targets(payload, root):
+    """書き込む先（実体のパス）のリスト。(先のリスト, 止めるラベル or None)。ラベルがあるときは先に関わらず止める。"""
+    tool = payload.get("tool_name", "")
+    inp = payload.get("tool_input") or {}
+    if tool in WRITE_TOOLS:
+        path = inp.get("file_path") or inp.get("notebook_path") or ""
+        if not path:
+            return [], None
+        base = base_cwd(payload, root)
+        return [_real_nfc(f) for f in path_forms(path, base)], None
+    if tool != "Bash":
+        return [], None
+    full = inp.get("command", "")
+    if not isinstance(full, str):
+        return [], None
+    if "\x00" in full:
+        return [], CHECKER_NUL_LABEL
+    flat = normalize(full)
+    if TMPDIR_ASSIGN.search(flat):
+        return [], CHECKER_TMPDIR_LABEL  # $TMPDIR の行き先を自分で変えられると、置き換えて比べる意味がなくなる
+    if GIT_ENV_ASSIGN.search(flat) and re.search(r"(?<![A-Za-z0-9_-])git(?![A-Za-z0-9_-])", flat):
+        return [], CHECKER_GIT_LABEL  # GIT_DIR=・GIT_WORK_TREE= など。git の向け先を付け替えられる
+    tmp = os.environ.get("TMPDIR")
+    if TMPDIR_REF.search(flat):
+        if not tmp:
+            return [], CHECKER_VAR_LABEL
+        flat = TMPDIR_REF.sub(lambda m: tmp, flat)  # $TMPDIR・${TMPDIR} だけを hook の環境変数 TMPDIR で置き換えて比べる（$TMPDIR_foo は置き換えない）
+    an = analyze(flat, base_cwd(payload, root))
+    if an.unreadable or an.too_long:
+        return [], (CHECKER_UNREADABLE_LABEL if WRITE_WORDS.search(flat) else None)
+    out = []
+    cd_var = False  # cd の行き先に変数があった（そのあとの相対パスの行き先が読めない）。後ろに書き込み先があるときだけ止める
+    for p in an.parts:
+        if p.cmd in ("cd", "pushd") and any(_has_var(x) for x in p.args):
+            cd_var = True
+            continue
+        items = write_targets(p)
+        if p.cmd in ("sed", "perl", "ruby") and any(re.match(r"^-[A-Za-z]*i", x) or x.startswith("--in-place") for x in p.args):
+            items = [(t, p.cwd) for t in _inplace_files(p.args)] + [(t, p.cwd) for t in p.redirs]
+        extra, bad_git, git_writes = checker_extra_targets(p)
+        if bad_git:
+            return [], CHECKER_GIT_LABEL
+        if p.cmd in ("tar", "bsdtar", "gtar", "zip", "sort", "split", "gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzstd",
+                     "compress", "uncompress", "sed", "awk", "gawk", "mawk", "nawk", "git"):
+            items = list(items) + extra
+        if cd_var and (items or git_writes):
+            return [], CHECKER_VAR_LABEL
+        for text, base in items:
+            if _has_var(text):
+                return [], CHECKER_VAR_LABEL
+            for w in word_texts(text):
+                if w in NULL_SINKS or re.fullmatch(r"/dev/fd/\d+", w):
+                    continue
+                if _has_var(w):
+                    return [], CHECKER_VAR_LABEL
+                for f in to_paths(w, base):
+                    out.append(_real_nfc(f))
+    return out, None
+
+
+def log_checker_write(root, tool, targets, agent_type):
+    log = Path(root) / "00_タスク管理" / "data" / "ng_log.jsonl"
+    if DRY_RUN or not log.parent.exists():
+        return
+    try:
+        with log.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "tool": tool, "label": "確かめる人の書き込み（通した）",
+                                "target": " ".join(sorted(set(targets)))[:500], "agent_type": agent_type}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def checker_overlay(payload, res):
+    """res（いまの判定）に checker の縛りを重ねる。checker でなければ res のまま。"""
+    at = payload.get("agent_type")
+    if not is_checker(at):
+        return res
+    if res is not None and res[0] == "deny":
+        return res
+    root = _SEEN["root"] if _SEEN["root"] != "unset" else None
+    if root is None:
+        root = project_dir(payload)
+    if root is None:
+        return res  # 本人のフォルダの外：結果の置き場の記録が無いので、今のまま
+    if res is not None and res[0] == "allow" and res[1] not in CHECKER_ALLOW_LABELS and not res[1].startswith(CHECKER_ALLOW_PREFIXES):
+        return "deny", res[1], res[2], res[3]  # 許可する例外は、削除・プロセスの停止の形だけ（R12）
+    targets, stop_label = checker_write_targets(payload, root)
+    tool = payload.get("tool_name")
+    if stop_label:
+        return "deny", stop_label, str((payload.get("tool_input") or {}).get("command", "")).replace("\x00", "\\x00")[:200], root
+    if not targets:
+        return res
+    ok = checker_roots(root)
+    for t in targets:
+        if not any(is_under(t, r) for r in ok):
+            return "deny", CHECKER_LABEL, t, root
+    log_checker_write(root, tool, targets, at)
+    return res
+
+
+def judge(payload):
+    """判定（_judge_base）に、確かめる人（checker）の縛りを重ねる。agent_type が無い・checker でないときは _judge_base のまま。"""
+    return checker_overlay(payload, _judge_base(payload))
 
 
 _SEEN = {"root": "unset"}  # judge が見つけた本人のフォルダ（締め切りを超えたときに使う）
@@ -2736,11 +3136,13 @@ def decide(payload_text, deadline=None):
     """入力の文字列から判定する。締め切り（DEADLINE_SEC）と、思わぬ例外の受け皿つき。
     (deny するか, ラベル, 対象, ログを書く本人のフォルダ, ツール名, 例外の受け皿を通ったか)"""
     payload = None
+    _SEEN["agent_type"] = None
     _arm(deadline_seconds(deadline))
     try:
         payload = json.loads(payload_text)
         if not isinstance(payload, dict):
             raise ValueError("payload is not an object")
+        _SEEN["agent_type"] = payload.get("agent_type")
         res = judge(payload)
         _disarm()
         if res is None:
